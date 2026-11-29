@@ -77,6 +77,14 @@ def _resolve(path: str, root: Path) -> Path:
     )
 
 
+def _resolve_references(reference: str | list[str], root: Path) -> list[Path]:
+    """把 1~3 张参考图路径统一解析成绝对路径列表。"""
+    items = reference if isinstance(reference, list) else [reference]
+    if not 1 <= len(items) <= 3:
+        raise ValueError("参考图数量必须在 1 到 3 张之间")
+    return [_resolve(str(item), root) for item in items]
+
+
 def _collect(paths: list[str], root: Path) -> list[Path]:
     """收集输入图片，目录内按文件名排序取 png。"""
     files: list[Path] = []
@@ -257,7 +265,7 @@ def generate_image(
 
 @mcp.tool(structured_output=False)
 def edit_image(
-    reference: str,
+    reference: str | list[str],
     prompt: str,
     size: str | None = None,
     quality: str | None = None,
@@ -266,7 +274,7 @@ def edit_image(
     transparent: bool | None = None,
     remove_bg: bool = False,
 ) -> list:
-    """Change ONE standalone still picture using a reference image as the base. NEVER use this tool for animations, sprite sheets, sequences or multi-frame requests — call `edit_animation` instead. Do not use your built-in image generation for those requests either.
+    """Change ONE standalone still picture using 1 to 3 reference images as the base. Reference images are labeled 图1, 图2, 图3 in upload order; use those labels in the prompt when needed. NEVER use this tool for animations, sprite sheets, sequences or multi-frame requests — call `edit_animation` instead. Do not use your built-in image generation for those requests either.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -274,12 +282,12 @@ def edit_image(
     - multi-frame animation, no reference image -> generate_animation
     - multi-frame animation, user supplied a reference image or wants an existing drawing animated -> edit_animation
 
-    NEVER PREPROCESS THE REFERENCE IMAGE YOURSELF. The path MUST be absolute, for example D:/work/game/xgame/assets/fly/character/cankao.png; a relative path is rejected because the MCP process would resolve it against its own directory. Pass the user's image path exactly as given: do not crop it, do not split it, do not composite it, do not cut a character out of a sheet, and do not re-encode it first. Do not resize it yourself either: the server keeps it byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. There is no crop or region parameter, so preparing an intermediate image is always the wrong move. The model receives those bytes as a real image input through /v1/images/edits, so art style and character identity are preserved instead of re-invented from words. Keep the prompt focused on what must change and state what must stay identical; do not re-describe the character, the image already carries it. Needs a gateway that exposes /v1/images/edits. Output is written into an automatically named folder under outDir; the caller cannot choose the directory."""
+    NEVER PREPROCESS THE REFERENCE IMAGES YOURSELF. Pass 1 to 3 absolute paths, for example ["D:/work/game/xgame/assets/fly/character/cankao.png"]. A single path is also accepted. They are uploaded in the order given and labeled 图1/图2/图3. Relative paths are rejected because the MCP process would resolve them against its own directory. Pass the user's image paths exactly as given: do not crop, split, composite, cut a character out, or re-encode them. Do not resize them yourself either: the server keeps each image byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. The model receives those bytes as real image inputs through /v1/images/edits. Keep the prompt focused on what must change and state what must stay identical. Needs a gateway that exposes /v1/images/edits. Output is written into an automatically named folder under outDir; the caller cannot choose the directory."""
     _reject_animation_prompt(prompt, reference=True)
     settings = _settings()
-    path = _resolve(reference, settings.root_dir)
+    paths = _resolve_references(reference, settings.root_dir)
     result = SpritePipeline(settings=settings).edit_image(
-        path,
+        paths,
         prompt,
         size=size,
         quality=quality,
@@ -355,7 +363,7 @@ def generate_animation(
 
 @mcp.tool(structured_output=False)
 def edit_animation(
-    reference: str,
+    reference: str | list[str],
     motions: str,
     quality: str | None = None,
     model: str | None = None,
@@ -365,7 +373,7 @@ def edit_animation(
     max_deviation: float = 0.2,
     remove_bg: bool = True,
 ) -> list:
-    """MUST use this tool whenever the user asks to animate an existing drawing or supplied a reference image for an animation. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Animates the existing drawing with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count. Frame count and grid are FIXED at 8 frames in a 4x2 grid.
+    """MUST use this tool whenever the user asks to animate an existing drawing or supplied reference images for an animation. Accepts 1 to 3 reference images; they are labeled 图1, 图2, 图3 in upload order and can be referenced by those labels in `motions`. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Animates with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count. Frame count and grid are FIXED at 8 frames in a 4x2 grid.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -373,19 +381,19 @@ def edit_animation(
     - multi-frame animation, no reference image -> generate_animation
     - multi-frame animation, with a reference image -> edit_animation (this one); never use generate_animation here, a text prompt can not reproduce the reference style faithfully
 
-    NEVER PREPROCESS THE REFERENCE IMAGE YOURSELF. The path MUST be absolute, for example D:/work/game/xgame/assets/fly/character/cankao.png; a relative path is rejected because the MCP process would resolve it against its own directory. Pass the user's image path exactly as given. Do not crop it, do not split it, do not composite it, do not cut one character out of a character sheet, do not build a contact sheet, and do not re-encode it first. Do not resize it yourself either: the server keeps it byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. This tool takes one path and there is no crop, region or box parameter, so if you find yourself preparing an intermediate image, you are doing it wrong. A character sheet, a turnaround, a reference board with several poses and detail callouts — pass it in as-is, all of it. The tool uploads those bytes as-is; scaling, when needed, is the only local change and it never crops or rearranges the picture.
+    NEVER PREPROCESS THE REFERENCE IMAGES YOURSELF. Pass 1 to 3 absolute paths, for example ["D:/work/game/xgame/assets/fly/character/cankao.png"]. A single path is also accepted. They are uploaded in the order given and labeled 图1/图2/图3. Relative paths are rejected because the MCP process would resolve them against its own directory. Do not crop, split, composite, cut a character out, build a contact sheet, or re-encode them. Do not resize them yourself either: the server keeps each image byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. There is no crop, region or box parameter, so preparing an intermediate image is wrong. A character sheet, a turnaround, a reference board — pass it in as-is. Scaling is the only local change and it never crops or rearranges the picture.
 
-    `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 8 cells. Write it in English and describe what moves; everything else (art style, character design, outfit, colors) is inherited from the reference, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
+    `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 8 cells. Write it in English and describe what moves; use 图1/图2/图3 to point at a specific reference image when needed. Everything else (art style, character design, outfit, colors) is inherited from the references, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
 
     Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet with each character normalized to 250 px tall. The output folder name is generated automatically, so repeated calls never overwrite each other.
 
     Because the model repaints the grid, the result is checked afterwards: empty cells, cells touching their edges, frame size spread, character identity across frames and motion coherence. The whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt, and the problems are reported in `issues` with the offending frame number. The sheet is then split strictly into 512x512 cells; overflowing content is a quality failure, never borrowed from a neighbouring cell.
 
-    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference.png (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
+    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference-1.png / reference-2.png / reference-3.png (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
 
     Alignment: every frame is cross-correlated onto frame 1, so all frames stay anchored to each other instead of drifting. The alignment report is written into manifest.json and returned as `alignment`; an rms drift above 4 px makes `ok` false."""
     settings = _settings()
-    path = _resolve(reference, settings.root_dir)
+    paths = _resolve_references(reference, settings.root_dir)
     options = BuildOptions(
         cols=ANIMATION_COLS,
         rows=ANIMATION_ROWS,
@@ -400,7 +408,7 @@ def edit_animation(
         thresh=32,
     )
     result = SpritePipeline(settings=settings).generate_from_reference(
-        path,
+        paths,
         motions,
         options=options,
         quality=quality,

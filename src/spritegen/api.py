@@ -175,6 +175,8 @@ class ImageClient:
         blobs = [images] if isinstance(images, bytes) else list(images)
         if not blobs:
             raise ImageAPIError("图生图至少需要一张参考图")
+        if len(blobs) > 3:
+            raise ImageAPIError("图生图最多支持 3 张参考图")
         target_model = model or self.settings.model
         payload: dict[str, str] = {
             "model": target_model,

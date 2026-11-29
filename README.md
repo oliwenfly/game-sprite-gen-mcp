@@ -94,6 +94,27 @@ D:/game-sprite-gen-mcp
 
 ## 使用
 
+### 调用规范提示词
+
+放进 AI 客户端的**系统提示词**即可：
+
+```text
+只用 spritegen MCP 生图，不用内置生图，不写代码，不直接调 API。
+
+单图无参考图 → generate_image
+单图有参考图 → edit_image
+动画无参考图 → generate_animation
+动画有参考图 → edit_animation
+
+“动画/序列帧/精灵图/多帧/gif”都算动画，不许调用单图工具。
+动画固定 8 帧、4×2、2048×1024，没有 size 参数。
+
+单图可以传 size。
+参考图传原始绝对路径，最多 3 张，按顺序叫图1、图2、图3，提示词里用这些编号区分。
+不要裁剪、缩放、拆分或预处理参考图，服务端会处理。
+generate_animation 的 motions 最多 8 行；edit_animation 的 motions 是一句整体动作。
+```
+
 直接对 AI 说你想做什么。
 
 ### 生成单图
@@ -106,7 +127,7 @@ D:/game-sprite-gen-mcp
 
 > 用 spritegen 把这张图改成蓝色：D:/work/fox.png
 
-参考图请给绝对路径。未超限时原样上传，超限时服务端会自动等比缩放。
+支持 1～3 张参考图，按传入顺序标为图1、图2、图3，提示词里可以直接写“按图2配色”。路径请给绝对路径；未超限时原样上传，超限时服务端会自动等比缩放。
 
 ### 生成序列帧动画
 
@@ -118,7 +139,7 @@ D:/game-sprite-gen-mcp
 
 > 用 spritegen 把 D:/work/fox.png 做成挥手动画
 
-`edit_animation` 会把参考图真正上传给模型，适合保持已有角色的画风、脸、服装和颜色。参考图用绝对路径；超限时会自动等比缩放，不裁剪、不拆分、不抠图。
+`edit_animation` 会把参考图真正上传给模型，适合保持已有角色的画风、脸、服装和颜色。支持 1～3 张参考图，按传入顺序标为图1、图2、图3；`motions` 里可以写“按图2的动作、图3的配色”。路径用绝对路径，超限时会自动等比缩放，不裁剪、不拆分、不抠图。
 
 ## 产物
 
@@ -135,7 +156,9 @@ generated/sprites/anim-20261129-1330-a3f1/
   overlay.png       对齐检查图
   manifest.json     图集信息
   source.png        模型生成的原始网格图
-  reference.png     实际上传的参考图（仅改动画）
+  reference-1.png   实际上传的参考图1（仅改动画）
+  reference-2.png   实际上传的参考图2（传了才有）
+  reference-3.png   实际上传的参考图3（传了才有）
 ```
 
 单图目录示例：

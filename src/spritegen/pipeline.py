@@ -38,6 +38,32 @@ def require_animation_canvas(image: Image.Image) -> None:
             "本地不会拉伸或重切错误画布，请重试。"
         )
 
+
+MAX_REFERENCE_IMAGES = 3
+
+
+def reference_paths(reference: str | Path | list[str | Path] | tuple[str | Path, ...]) -> list[Path]:
+    """把单张或多张参考图统一成 1~3 个本地路径。"""
+    items = reference if isinstance(reference, (list, tuple)) else [reference]
+    if not 1 <= len(items) <= MAX_REFERENCE_IMAGES:
+        raise ValueError(f"参考图数量必须在 1 到 {MAX_REFERENCE_IMAGES} 张之间")
+    paths = [Path(item).expanduser().resolve() for item in items]
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"参考图不存在：{'、'.join(missing)}")
+    return paths
+
+
+def with_reference_labels(prompt: str, count: int) -> str:
+    """在提示词开头声明图1/图2/图3的编号，按上传顺序对应。"""
+    labels = "、".join(f"图{i} (image {i})" for i in range(1, count + 1))
+    names = "/".join(f"图{i}" for i in range(1, count + 1))
+    return (
+        f"Reference images are attached in upload order: {labels}. "
+        f"When the prompt mentions {names}, it refers to the image with that number.\n\n{prompt}"
+    )
+
+
 # 交付时角色的标准身高（像素）。手机上一个角色 250px 足够清晰，
 # PC 端放大到 375px 仍然锐利；再高只是浪费显存，再低会糊掉细节。
 ANIMATION_CHAR_HEIGHT = 250
@@ -192,7 +218,7 @@ class ReferenceAnimationResult:
 
     model: str
     attempts: int
-    reference: Path
+    references: list[Path]
     source: Path
     spritesheet: Path
     manifest: Path
@@ -216,7 +242,8 @@ class ReferenceAnimationResult:
             "name": self.name,
             "model": self.model,
             "attempts": self.attempts,
-            "reference": str(self.reference),
+            "reference": str(self.references[0]),
+            "references": [str(path) for path in self.references],
             "source": str(self.source),
             "frame_count": self.frame_count,
             "frame_size": list(self.frame_size),
@@ -457,7 +484,7 @@ class SpritePipeline:
 
     def generate_from_reference(
         self,
-        reference: str | Path,
+        reference: str | Path | list[str | Path] | tuple[str | Path, ...],
         motions: list[str] | str,
         *,
         options: BuildOptions | None = None,
@@ -471,14 +498,12 @@ class SpritePipeline:
     ) -> ReferenceAnimationResult:
         """以参考图为底整张重绘：只调用一次接口，让模型把整张网格画出来。
 
-        参考图既可以是单张角色图，也可以已经是序列帧图集；无论哪种都只发一次
-        /v1/images/edits，成本与帧数无关。帧数、网格与画布同样是固定 8 帧 4×2、
-        2048×1024，产物目录名自动随机生成。
+        参考图支持 1~3 张，按上传顺序在提示词里标成图1、图2、图3；
+        无论几张都只发一次 /v1/images/edits，成本与帧数无关。
+        帧数、网格与画布同样是固定 8 帧 4×2、2048×1024，产物目录名自动随机生成。
         """
         self.settings.require_key()
-        source = Path(reference).expanduser().resolve()
-        if not source.is_file():
-            raise FileNotFoundError(f"参考图不存在：{source}")
+        sources = reference_paths(reference)
         cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
@@ -491,17 +516,25 @@ class SpritePipeline:
         target.mkdir(parents=True, exist_ok=True)
 
         # 参考图只在超限时等比缩放；不裁剪、不拆分、不去背、不合成。
-        # 未超限则原样上传，确保用户给的图就是模型看到的图。
-        ref_blob, _ = prepare_reference(source.read_bytes(), f"参考图 {source.name} ")
-        # 存一份实际上传的字节供追溯；未缩放时与用户给的字节完全一致。
-        ref_path = target / "reference.png"
-        ref_path.write_bytes(ref_blob)
+        # 按上传顺序编号，未超限则原样上传，确保用户给的图就是模型看到的图。
+        ref_blobs: list[bytes] = []
+        ref_paths: list[Path] = []
+        for index, source in enumerate(sources, 1):
+            blob, _ = prepare_reference(source.read_bytes(), f"图{index} {source.name} ")
+            ref_blobs.append(blob)
+            # 存一份实际上传的字节供追溯；未缩放时与用户给的字节完全一致。
+            ref_path = target / f"reference-{index}.png"
+            ref_path.write_bytes(blob)
+            ref_paths.append(ref_path)
 
         use_alpha = self.settings.transparent if transparent is None else transparent
         backdrop = BACKDROP_TRANSPARENT if use_alpha else WHITE_BACKDROP
         # motions 既接受列表（按帧描述），也接受一句话（整体描述）。
         motion_text = self._motion_text(motions)
-        prompt_body = self.compose_sheet_edit(motion_text, cols, rows, backdrop)
+        prompt_body = with_reference_labels(
+            self.compose_sheet_edit(motion_text, cols, rows, backdrop),
+            len(ref_blobs),
+        )
 
         best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
         attempts = 0
@@ -511,7 +544,7 @@ class SpritePipeline:
             blobs, used_model = self._call_with_alpha(
                 self.client.edit,
                 text,
-                ref_blob,
+                ref_blobs,
                 use_alpha=use_alpha,
                 size=ANIMATION_CANVAS_SIZE,
                 quality=quality,
@@ -544,7 +577,7 @@ class SpritePipeline:
         return ReferenceAnimationResult(
             model=used_model,
             attempts=attempts,
-            reference=ref_path,
+            references=ref_paths,
             source=source_path,
             spritesheet=built.spritesheet,
             manifest=built.manifest,
@@ -644,7 +677,7 @@ class SpritePipeline:
 
     def edit_image(
         self,
-        reference: str | Path,
+        reference: str | Path | list[str | Path] | tuple[str | Path, ...],
         prompt: str,
         *,
         size: str | None = None,
@@ -654,17 +687,22 @@ class SpritePipeline:
         transparent: bool | None = None,
         remove_bg: bool = False,
     ) -> SingleImageResult:
-        """改图：以参考图为底按提示词重绘独立图片，走 /v1/images/edits。"""
+        """改图：以 1~3 张参考图为底按提示词重绘独立图片，走 /v1/images/edits。
+
+        参考图按上传顺序标成图1、图2、图3，提示词可以直接用这些编号指代。
+        """
         self.settings.require_key()
         text = prompt.strip()
         if not text:
             raise ValueError("prompt 不能为空")
-        source = Path(reference).expanduser().resolve()
-        if not source.is_file():
-            raise FileNotFoundError(f"参考图不存在：{source}")
+        sources = reference_paths(reference)
         # 与序列帧共用同一套缩放规则：未超限原样上传，超限只等比缩放。
-        ref_blob, _ = prepare_reference(source.read_bytes(), f"参考图 {source.name} ")
+        ref_blobs = [
+            prepare_reference(source.read_bytes(), f"图{index} {source.name} ")[0]
+            for index, source in enumerate(sources, 1)
+        ]
         use_alpha = self.settings.transparent if transparent is None else transparent
+        text = with_reference_labels(text, len(ref_blobs))
         if use_alpha:
             text = f"{text.rstrip('.')}. {BACKDROP_TRANSPARENT}."
         asset_name = auto_name("edited")
@@ -673,7 +711,7 @@ class SpritePipeline:
         blobs, used_model = self._call_with_alpha(
             self.client.edit,
             text,
-            ref_blob,
+            ref_blobs,
             use_alpha=use_alpha,
             size=size,
             quality=quality,

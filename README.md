@@ -1,81 +1,83 @@
 # game-sprite-gen-mcp
 
-给 AI 客户端用的生图 MCP：生成单图、改单图，以及生成/修改固定 8 帧序列帧动画。
+English | [中文](README.zh-CN.md)
 
-![fox_hit 序列帧瓦片图](example-fox-hit.png)
+An image-generation MCP for AI clients: generate single images, edit single images, and generate or edit fixed 8-frame sprite animations.
 
-## 功能
+![fox_hit sprite sheet](example-fox-hit.png)
 
-| 工具 | 用途 |
+## Features
+
+| Tool | Purpose |
 | --- | --- |
-| `generate_image` | 根据文字生成一张图 |
-| `edit_image` | 根据参考图改一张图 |
-| `generate_animation` | 根据文字生成 8 帧序列帧动画 |
-| `edit_animation` | 根据参考图生成 8 帧序列帧动画 |
+| `generate_image` | Generate one image from a prompt |
+| `edit_image` | Edit one image using reference images |
+| `generate_animation` | Generate an 8-frame sprite animation from a prompt |
+| `edit_animation` | Generate an 8-frame sprite animation from reference images |
 
-另外提供 3 个本地图片处理工具：`build_spritesheet`、`inspect_spritesheet`、`remove_background`。
+Three local image tools are also available: `build_spritesheet`, `inspect_spritesheet`, and `remove_background`.
 
-序列帧固定为 **8 帧（4 列 × 2 行）**，生成画布固定为 **2048×1024**，交付为单行 8 列瓦片图、单帧、GIF 预览和 `manifest.json`。帧数和画布不能通过参数或提示词修改。
+Animations are fixed at **8 frames (4 columns × 2 rows)** with a **2048×1024** generation canvas. Outputs include a single-row tile sheet, individual frames, a GIF preview, and `manifest.json`. Frame count and canvas size cannot be changed by parameters or prompts.
 
-## 安装
+## Installation
 
-### 1. 准备 Python
+### 1. Prepare Python
 
-需要 Python 3.10+。安装时勾选 **Add Python to PATH**。
+Requires Python 3.10+. Enable **Add Python to PATH** during installation.
 
-检查版本：
+Check your version:
 
 ```bash
 python --version
 ```
 
-macOS / Linux 用：
+On macOS / Linux:
 
 ```bash
 python3 --version
 ```
 
-### 2. 放置源码
+### 2. Place the source
 
-把项目解压到任意目录，例如：
+Unzip the project anywhere, for example:
 
 ```text
 D:/game-sprite-gen-mcp
 ```
 
-第一次启动时会自动安装依赖，需要联网。
+Dependencies are installed automatically on first launch, so an internet connection is required.
 
-### 3. 配置 API
+### 3. Configure the API
 
-把 `config.example.json` 复制/改名为 `config.json`，填入你的 `apiKey`：
+Copy or rename `config.example.json` to `config.json` and fill in your `apiKey`:
 
 ```json
 {
   "baseUrl": "https://api.openai.com",
   "model": "gpt-image-2.5",
   "quality": "auto",
-  "apiKey": "sk-你的Key",
+  "apiKey": "sk-your-key",
   "outDir": "generated/sprites",
   "timeoutMs": 600000,
   "transparent": false
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 | --- | --- |
-| `apiKey` | 必填，生图接口的 Key |
-| `baseUrl` | 接口地址，支持 OpenAI 兼容网关 |
-| `model` | 生图模型 |
+| `apiKey` | Required; your image API key |
+| `baseUrl` | API base URL; OpenAI-compatible gateways are supported |
+| `model` | Generation model |
 | `quality` | `low` / `medium` / `high` / `auto` |
-| `outDir` | 产物目录，默认 `generated/sprites` |
-| `timeoutMs` | 请求超时，默认 10 分钟 |
-| `transparent` | 是否默认生成透明背景 |
+| `outDir` | Output directory, default `generated/sprites` |
+| `timeoutMs` | Request timeout, default 10 minutes |
+| `transparent` | Generate transparent backgrounds by default |
 
-改完配置立即生效，不用重启服务。
+Changes take effect immediately; no service restart is needed.
 
-### 4. 配置到 AI 客户端
+### 4. Add it to your AI client
 
-在 AI 客户端的 MCP 配置中加入：
+Add this to your AI client's MCP configuration:
 
 ```json
 {
@@ -88,80 +90,80 @@ D:/game-sprite-gen-mcp
 }
 ```
 
-只需要把 `args` 里的路径换成你实际放置源码的目录。macOS / Linux 的 `command` 写 `python3`。
+Only change the path in `args` to the directory where you placed the source. Use `python3` as `command` on macOS / Linux.
 
-重启客户端即可使用。
+Restart the client and it is ready to use.
 
-## 使用
+## Usage
 
-### 调用规范提示词
+### System prompt
 
-放进 AI 客户端的**系统提示词**即可：
+Put this in your AI client's **system prompt**:
 
 ```text
-只用 spritegen MCP 生图，不用内置生图，不写代码，不直接调 API。
+Use spritegen MCP for all image generation. Do not use built-in image generation, do not write code, and do not call image APIs directly.
 
-单图无参考图 → generate_image
-单图有参考图 → edit_image
-动画无参考图 → generate_animation
-动画有参考图 → edit_animation
+Single image, no reference → generate_image
+Single image, with reference → edit_image
+Animation, no reference → generate_animation
+Animation, with reference → edit_animation
 
-“动画/序列帧/精灵图/多帧/gif”都算动画，不许调用单图工具。
-动画固定 8 帧、4×2、2048×1024，没有 size 参数。
+“Animation”, “sprite sheet”, “sequence”, “frames”, and “gif” all mean animation. Never call a single-image tool for animation.
+Animations are fixed at 8 frames, 4×2 grid, 2048×1024 canvas. There is no size parameter.
 
-单图可以传 size。
-参考图传原始绝对路径，最多 3 张，按顺序叫图1、图2、图3，提示词里用这些编号区分。
-不要裁剪、缩放、拆分或预处理参考图，服务端会处理。
-generate_animation 的 motions 最多 8 行；edit_animation 的 motions 是一句整体动作。
+Single-image tools can pass size.
+Pass reference images as original absolute paths, up to 3. They are labeled 图1, 图2, 图3 in upload order; use these labels in prompts.
+Do not crop, resize, split, or preprocess reference images. The server handles scaling.
+generate_animation motions: at most 8 lines. edit_animation motions: one overall action description.
 ```
 
-直接对 AI 说你想做什么。
+Then just tell the AI what you want.
 
-### 生成单图
+### Generate a single image
 
-> 用 spritegen 生成一张狐狸头像，1024x1024
+> Use spritegen to generate a fox avatar, 1024x1024
 
-单图工具可以传 `size`，例如 `1024x1024`、`1536x1024`。
+Single-image tools accept `size`, for example `1024x1024` or `1536x1024`.
 
-### 修改单图
+### Edit a single image
 
-> 用 spritegen 把这张图改成蓝色：D:/work/fox.png
+> Use spritegen to make this image blue: D:/work/fox.png
 
-支持 1～3 张参考图，按传入顺序标为图1、图2、图3，提示词里可以直接写“按图2配色”。路径请给绝对路径；未超限时原样上传，超限时服务端会自动等比缩放。
+Supports 1–3 reference images, labeled 图1, 图2, 图3 in upload order. You can write prompts like “use 图2's colors”. Use absolute paths. Images are uploaded unchanged unless they exceed the size limit, in which case they are scaled down proportionally.
 
-### 生成序列帧动画
+### Generate an animation
 
-> 用 spritegen 做一个狐狸奔跑的序列帧，透明背景
+> Use spritegen to make an 8-frame fox running sprite animation with a transparent background
 
-序列帧固定 8 帧、4×2 网格、2048×1024 画布，不能指定帧数或尺寸。
+Animations are fixed at 8 frames, a 4×2 grid, and a 2048×1024 canvas. Frame count and size cannot be specified.
 
-### 根据参考图生成动画
+### Animate from references
 
-> 用 spritegen 把 D:/work/fox.png 做成挥手动画
+> Use spritegen to turn D:/work/fox.png into a waving animation
 
-`edit_animation` 会把参考图真正上传给模型，适合保持已有角色的画风、脸、服装和颜色。支持 1～3 张参考图，按传入顺序标为图1、图2、图3；`motions` 里可以写“按图2的动作、图3的配色”。路径用绝对路径，超限时会自动等比缩放，不裁剪、不拆分、不抠图。
+`edit_animation` uploads the reference images to the model, which preserves the existing art style, face, outfit, and colors. It supports 1–3 reference images, labeled 图1, 图2, 图3 in upload order. In `motions`, you can write things like “use 图2's motion and 图3's colors”. Use absolute paths. Oversized images are scaled down proportionally; they are never cropped, split, or cut out.
 
-## 产物
+## Output
 
-产物在 `outDir` 下，每次调用自动生成独立目录。
+Outputs go under `outDir`, with a new directory created for each call.
 
-序列帧目录示例：
+Animation output example:
 
 ```text
 generated/sprites/anim-20261129-1330-a3f1/
-  spritesheet.png   单行 8 列瓦片图
-  frame-0.png ...   单帧
-  preview.gif       GIF 预览
-  contact.png       联系图
-  overlay.png       对齐检查图
-  manifest.json     图集信息
-  source.png        模型生成的原始网格图
-  reference-1.png   实际上传的参考图1（仅改动画）
-  reference-2.png   实际上传的参考图2（传了才有）
-  reference-3.png   实际上传的参考图3（传了才有）
+  spritesheet.png   single-row tile sheet
+  frame-0.png ...   individual frames
+  preview.gif       GIF preview
+  contact.png       contact sheet
+  overlay.png       alignment check
+  manifest.json     atlas data
+  source.png        original grid image from the model
+  reference-1.png   reference image 1 actually uploaded (edit_animation only)
+  reference-2.png   reference image 2, when provided
+  reference-3.png   reference image 3, when provided
 ```
 
-单图目录示例：
+Single-image output example:
 
 ```text
 generated/sprites/image-20261129-1330-a3f1/
@@ -170,4 +172,4 @@ generated/sprites/image-20261129-1330-a3f1/
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT, see [LICENSE](LICENSE).

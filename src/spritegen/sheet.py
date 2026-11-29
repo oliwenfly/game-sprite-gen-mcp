@@ -1,4 +1,4 @@
-"""序列帧图集构建：拆格、统一缩放、锚点对齐、锁轮廓、调色板、合图与导出。"""
+"""序列帧图集构建：拆格、锚点对齐、锁轮廓、调色板、合图与导出。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ class BuildOptions:
     cols: int = 4
     rows: int = 2
     anchor: str = "bottom"
-    target_h: int = 0
     pad: int = 0
     thresh: int = 32
     lock_outline: bool = False
@@ -29,12 +28,6 @@ class BuildOptions:
     loop: bool = True
     gutter: int = 4
     raw: bool = False
-    # frame：每帧按自身稳健身高归一化；global：所有帧同一系数；none：不缩放。
-    scale: str = "frame"
-    # 每帧缩放系数的钳制范围，避免把真实的下蹲/跳跃强行拉平。
-    # 仅在未指定 target_h 时生效；给了目标身高就按目标算，不再钳制。
-    scale_min: float = 0.9
-    scale_max: float = 1.1
     # 是否用掩码互相关做精修（比纯 bbox 锚点稳得多）。
     register: bool = True
     # 时序平滑强度：0 关闭，1 只滤单帧跳变，2 更强。
@@ -92,15 +85,38 @@ def _largest_component_bbox(mask: Image.Image) -> tuple[int, int, int, int] | No
     PIL 没有连通域标记，这里用腐蚀去掉细碎噪点后再取 bbox：
     碎屑和投影通常在形态学开运算后消失，主体轮廓保留。
     """
-    if mask.getbbox() is None:
+    raw = mask.getbbox()
+    if raw is None:
         return None
     # 开运算（先腐蚀后膨胀）去掉小连通域，核大小按图像尺寸自适应。
     radius = max(1, round(min(mask.size) / 128))
     size = radius * 2 + 1
     opened = mask.filter(ImageFilter.MinFilter(size)).filter(ImageFilter.MaxFilter(size))
     bbox = opened.getbbox()
-    # 开运算把主体也吃掉了（例如角色本身很细），退回原始 bbox。
-    return bbox or mask.getbbox()
+    if bbox is None:
+        return raw
+    # 开运算会把细肢、天线、细长尾巴这类结构削掉，bbox 因此明显小于真实内容。
+    # 一旦缩水超过 40%，说明腐蚀吃过头了，宁可信原始 bbox：
+    # 接地线、质心和防裁切边界都依赖它，bbox 偏小会直接算歪。
+    raw_w, raw_h = raw[2] - raw[0], raw[3] - raw[1]
+    new_w, new_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    if new_w < raw_w * 0.6 or new_h < raw_h * 0.6:
+        return raw
+    return bbox
+
+
+def grid_edges(length: int, count: int) -> list[int]:
+    """把一条边等分成 count 段，返回 count+1 个边界坐标。
+
+    用 round(length * i / count) 而不是“整除后累加”：长度不能被 count 整除时，
+    整除会让误差一路累积（到最后一格整体偏几像素），这里把余数均摊到各段，
+    单段误差不超过 0.5px 且不累积，切出来的格子严格覆盖整张图、不丢像素。
+    """
+    if count <= 0:
+        raise ValueError("格数必须为正整数")
+    if length < count:
+        raise ValueError(f"边长 {length} 小于格数 {count}，无法切分")
+    return [round(length * index / count) for index in range(count + 1)]
 
 
 def split_grid(
@@ -112,24 +128,23 @@ def split_grid(
 ) -> tuple[list[Image.Image], tuple[int, int]]:
     """按等分网格严格切图，返回帧列表与单格尺寸。
 
-    序列帧画布固定 2048×1024、4×2 网格，每格就是 512×512。这里只取格内像素，
-    不再用自适应窗口跨到邻格：模型把尾巴画越界是质检问题，应该报 issue 并重跑，
-    不能靠把相邻格内容切进来假装修好。`thresh` 仅为兼容旧调用保留。
+    边界由 grid_edges 计算：图片尺寸能被格数整除时就是 512×512 这种整齐切法，
+    不能整除时余数均摊到各段（相邻格最多差 1px），不会像整除累加那样越切越偏。
+    这里只取格内像素，不再用自适应窗口跨到邻格：模型把尾巴画越界是质检问题，
+    应该报 issue 并重跑，不能靠把相邻格内容切进来假装修好。`thresh` 仅为兼容旧调用保留。
     """
     if cols <= 0 or rows <= 0:
         raise ValueError("cols 与 rows 必须为正整数")
     rgba = img.convert("RGBA")
-    cw = rgba.width // cols
-    ch = rgba.height // rows
-    if cw == 0 or ch == 0:
-        raise ValueError(f"图片 {rgba.size} 太小，无法切分为 {cols}×{rows} 网格")
+    xs = grid_edges(rgba.width, cols)
+    ys = grid_edges(rgba.height, rows)
 
     frames = [
-        rgba.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
+        rgba.crop((xs[col], ys[row], xs[col + 1], ys[row + 1]))
         for row in range(rows)
         for col in range(cols)
     ]
-    return frames, (cw, ch)
+    return frames, (xs[1] - xs[0], ys[1] - ys[0])
 
 
 class SheetBuilder:
@@ -138,82 +153,12 @@ class SheetBuilder:
     def __init__(self, options: BuildOptions | None = None) -> None:
         self.opts = options or BuildOptions()
         self.frames: list[Image.Image] = []
-        self.bboxes: list[tuple[int, int, int, int]] = []
         self.canvas_w = 0
         self.canvas_h = 0
         self.pivot = (0, 0)
-        # 每帧实际使用的缩放系数与对齐报告，供 manifest 与返回值使用。
-        self.scale_factors: list[float] = []
         self.alignment: dict = {}
 
     # ---------- 处理步骤 ----------
-
-    def compute_bboxes(self) -> None:
-        """计算每帧的稳健包围盒（最大连通域），忽略悬浮碎屑与分离投影。"""
-        self.bboxes = []
-        for frame in self.frames:
-            mask = _alpha_mask(frame, self.opts.thresh)
-            box = _largest_component_bbox(mask) or (0, 0, frame.width, frame.height)
-            self.bboxes.append(box)
-        self.scale_factors = [1.0] * len(self.frames)
-
-    def uniform_scale(self) -> None:
-        """按 scale 策略归一化每帧尺寸，消除模型画大画小的帧间差异。
-
-        - frame：每帧按自身稳健身高缩放到同一目标身高；
-        - global：所有帧用同一个系数，保持真实动作幅度；
-        - none：不缩放。
-
-        指定 target_h 时严格缩到目标身高，不再套用钳制区间：用户要的是
-        "角色交付后就这么高"，把它钳在 0.9 会让 target_h 名不副实。
-        只有未指定目标时，才用钳制区间挡住姿势导致的身高变化。
-        """
-        if not self.frames:
-            return
-        heights = [bottom - top for _, top, _, bottom in self.bboxes]
-        if not heights or max(heights) <= 0:
-            return
-
-        if self.opts.scale == "none":
-            return
-
-        # 目标身高：用户显式给了 target_h 就用它，否则取各帧身高中位数。
-        explicit_target = self.opts.target_h > 0
-        target = float(self.opts.target_h) if explicit_target else float(sorted(heights)[len(heights) // 2])
-        if target <= 0:
-            return
-
-        if self.opts.scale == "global":
-            # 单一系数，保证帧间比例与真实动作幅度都不变。
-            factor = target / max(heights) if max(heights) else 1.0
-            factors = [factor] * len(self.frames)
-        else:
-            factors = []
-            for height in heights:
-                raw = target / height if height else 1.0
-                if explicit_target:
-                    # 显式目标身高：直接采用，允许大幅缩小或放大。
-                    factors.append(raw)
-                else:
-                    # 未指定目标：用钳制区间挡住姿势导致的高度变化。
-                    factors.append(min(self.opts.scale_max, max(self.opts.scale_min, raw)))
-
-        self.scale_factors = factors
-        if all(abs(f - 1.0) < 1e-6 for f in factors):
-            return
-
-        scaled = []
-        scaled_boxes = []
-        for frame, box, factor in zip(self.frames, self.bboxes, factors):
-            if abs(factor - 1.0) < 1e-6:
-                scaled.append(frame)
-                scaled_boxes.append(box)
-                continue
-            size = (max(1, round(frame.width * factor)), max(1, round(frame.height * factor)))
-            scaled.append(frame.resize(size, Image.LANCZOS))
-            scaled_boxes.append(tuple(round(v * factor) for v in box))
-        self.frames = scaled
-        self.bboxes = scaled_boxes  # type: ignore[assignment]
 
     def _ground_line(self, mask: Image.Image, bbox: tuple[int, int, int, int]) -> int:
         """稳健接地线：取底部满足最小像素密度的最低行，忽略零星噪点。
@@ -252,14 +197,28 @@ class SheetBuilder:
             return (bbox[0] + bbox[2]) * 0.5
         return weighted / total
 
-    def _translate(self, frame: Image.Image, dx: float, dy: float) -> Image.Image:
-        """把画面内容整体平移 (dx, dy) 像素，用仿射变换保留亚像素精度。
+    @staticmethod
+    def _pad_to_canvas(frame: Image.Image, width: int, height: int) -> Image.Image:
+        """把帧贴到统一画布左上角：内容坐标不变，尺寸对齐到画布。"""
+        if frame.size == (width, height):
+            return frame
+        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        canvas.alpha_composite(frame, (0, 0))
+        return canvas
 
-        仿射矩阵 (1, 0, -dx, 0, 1, -dy) 表示输出像素取输入 (x-dx, y-dy)，
-        等价于把内容移动到 +dx/+dy 方向。
+    def _translate(self, frame: Image.Image, dx: float, dy: float) -> Image.Image:
+        """把画面内容整体平移 (dx, dy) 像素。
+
+        整数位移直接搬像素（paste），完全不重采样：对齐只改位置，不改像素采样。
+        只有极少数亚像素位移才退回仿射插值，避免把整帧插糊。
         """
         if abs(dx) < 1e-6 and abs(dy) < 1e-6:
             return frame
+        ix, iy = round(dx), round(dy)
+        if abs(dx - ix) < 1e-6 and abs(dy - iy) < 1e-6:
+            out = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+            out.paste(frame, (ix, iy))
+            return out
         return frame.transform(
             frame.size,
             Image.AFFINE,
@@ -342,76 +301,97 @@ class SheetBuilder:
         # 余量按互相关搜索范围与 pad 共同决定，保证最大可能的位移也放得下。
         max_w = max(frame.width for frame in self.frames)
         max_h = max(frame.height for frame in self.frames)
-        margin = max(8, round(min(max_w, max_h) * max(0.0, self.opts.margin_ratio))) + self.opts.pad
-        self.canvas_w = max_w + margin * 2
-        self.canvas_h = max_h + margin * 2
+        slack = max(8, round(min(max_w, max_h) * max(0.0, self.opts.margin_ratio)))
+        margin = slack + self.opts.pad
+        canvas_w = max_w + margin * 2
+        canvas_h = max_h + margin * 2
+
+        # 先把每帧贴到同一尺寸的画布上，再做掩码与互相关。
+        # 各帧尺寸不一定相同（切图除不尽时相邻格差 1px、外部传入的散帧更是随意），
+        # 而互相关内部用 ImageChops 做差：尺寸不一致时低版本 Pillow 直接报
+        # images do not match，高版本会静默裁到较小的一张，配准结果因此偏掉。
+        # 贴到统一画布后两者都消失，且内容坐标不变，后续锚点/位移的含义保持一致。
+        self.frames = [self._pad_to_canvas(frame, canvas_w, canvas_h) for frame in self.frames]
 
         masks = [_alpha_mask(frame, self.opts.thresh) for frame in self.frames]
         boxes = [_largest_component_bbox(mask) or (0, 0, frame.width, frame.height)
                  for mask, frame in zip(masks, self.frames)]
+        has_content = [mask.getbbox() is not None for mask in masks]
 
         if self.opts.anchor == "bottom":
             grounds = [self._ground_line(mask, box) for mask, box in zip(masks, boxes)]
-            # 接地线做一次跨帧中值，压掉个别帧被投影带偏的情况。
-            ground_ref = sorted(grounds)[len(grounds) // 2]
             centers = [self._centroid_x(mask, box) for mask, box in zip(masks, boxes)]
-            center_ref = sorted(centers)[len(centers) // 2]
         else:
             grounds = [(box[1] + box[3]) * 0.5 for box in boxes]
-            ground_ref = sorted(grounds)[len(grounds) // 2]
             centers = [(box[0] + box[2]) * 0.5 for box in boxes]
-            center_ref = sorted(centers)[len(centers) // 2]
 
-        # 以中位锚点决定基准帧的放置位置，避免第 1 帧本身是离群帧时整体偏移。
-        base_dx = self.canvas_w * 0.5 - center_ref
-        base_dy = (
-            (self.canvas_h - self.opts.pad - ground_ref) if self.opts.anchor == "bottom"
-            else (self.canvas_h * 0.5 - ground_ref)
-        )
-        dxs = [base_dx] * len(self.frames)
-        dys = [base_dy] * len(self.frames)
+        # 接地线不能贴在画布最底一行：ground 之下的投影、尾巴尖这类稀疏像素
+        # 会被直接裁掉，所以底部留出 slack 像素，pivot 也和这条线保持一致。
+        ground_target = canvas_h - self.opts.pad - slack
+
+        # 初值一律来自逐帧锚点：每帧各自居中对齐，与第 1 帧无关，
+        # 因此第 1 帧本身画歪也不会把整套帧带偏。
+        dxs = [canvas_w * 0.5 - c for c in centers]
+        dys = [
+            (ground_target - g) if self.opts.anchor == "bottom" else (canvas_h * 0.5 - g)
+            for g in grounds
+        ]
 
         if self.opts.register and len(self.frames) > 1:
-            # 互相关精修：以第 1 帧为参照估计每帧的相对位移。
-            # 所有帧出自同一张网格、同一个角色，彼此姿势接近，配准才有效；
-            # 若拿一张外部参考图当基准，等于拿不同姿势比形状，算出来是噪声。
-            search = max(2, round(min(self.canvas_w, self.canvas_h) * 0.06))
-            base_mask = masks[0]
-            dxs = [base_dx]
-            dys = [base_dy]
-            for index in range(1, len(self.frames)):
-                rdx, rdy = self._register_offset(base_mask, masks[index], search)
-                # _register_offset 返回的是“把该帧拉回基准所需的位移”，与 dxs 同向。
-                # 这里不做中值过滤：单帧跳变正是要被拉回的目标，过滤掉反而留下偏移。
-                dxs.append(base_dx + rdx)
-                dys.append(base_dy + rdy)
-        else:
-            # 不用配准时退回逐帧锚点对齐，此时才需要时序平滑抑制单帧跳变。
-            dxs = [self.canvas_w * 0.5 - c for c in centers]
-            dys = [
-                (self.canvas_h - self.opts.pad - g) if self.opts.anchor == "bottom"
-                else (self.canvas_h * 0.5 - g)
-                for g in grounds
+            # 互相关只做“残余精修”，不负责找绝对位移。
+            # 直接把原始掩码丢进去是不行的：搜索半径只有画布短边的 6%，
+            # 而帧内大小不一致会让锚点偏移远超这个范围，粗搜会在边界饱和，
+            # 结果是整帧错位。这里先按锚点把掩码搬到同一位置，再量剩下的偏差。
+            search = max(2, round(min(canvas_w, canvas_h) * 0.06))
+            normalized = [
+                mask.transform(mask.size, Image.AFFINE, (1, 0, -dx, 0, 1, -dy), resample=Image.NEAREST)
+                for mask, dx, dy in zip(masks, dxs, dys)
             ]
+            for index in range(1, len(self.frames)):
+                rdx, rdy = self._register_offset(normalized[0], normalized[index], search)
+                # 不做中值过滤：单帧跳变正是要被拉回的目标，过滤掉反而留下偏移。
+                dxs[index] += rdx
+                dys[index] += rdy
+        else:
+            # 不用配准时，锚点位移本身就是全部修正，交给时序平滑抑制单帧跳变。
             dxs = self._smooth(dxs)
             dys = self._smooth(dys)
 
-        aligned = []
-        for frame, dx, dy in zip(self.frames, dxs, dys):
-            # 先把帧贴到画布左上角，再在画布坐标系里平移，两套坐标才不会错位。
-            canvas = Image.new("RGBA", (self.canvas_w, self.canvas_h), (0, 0, 0, 0))
-            canvas.alpha_composite(frame, (0, 0))
-            moved = self._translate(canvas, dx, dy)
-            aligned.append(moved)
-        self.frames = aligned
+        # 位移一律取整：对齐只搬像素，不做重采样，交付帧才不会被插值变糊。
+        dxs = [round(dx) for dx in dxs]
+        dys = [round(dy) for dy in dys]
+
+        # 防裁切：按质心/接地线摆位后，单侧长尾、伸出的手臂或配准余量都可能把
+        # 内容推过画布边界。这里统一扩边并整体平移，所有帧同步移动，
+        # 帧间相对位置不变，也就不会因为某一帧被裁而破坏对齐。
+        pad_left = pad_top = pad_right = pad_bottom = 0
+        bounds = [
+            (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
+            for box, dx, dy, ok in zip(boxes, dxs, dys, has_content) if ok
+        ]
+        if bounds:
+            pad_left = max(0, math.ceil(-min(item[0] for item in bounds)))
+            pad_top = max(0, math.ceil(-min(item[1] for item in bounds)))
+            pad_right = max(0, math.ceil(max(item[2] for item in bounds) - canvas_w))
+            pad_bottom = max(0, math.ceil(max(item[3] for item in bounds) - canvas_h))
+        if pad_left or pad_top or pad_right or pad_bottom:
+            grown_w = canvas_w + pad_left + pad_right
+            grown_h = canvas_h + pad_top + pad_bottom
+            dxs = [dx + pad_left for dx in dxs]
+            dys = [dy + pad_top for dy in dys]
+            self.frames = [self._pad_to_canvas(frame, grown_w, grown_h) for frame in self.frames]
+            canvas_w, canvas_h = grown_w, grown_h
+
+        self.canvas_w, self.canvas_h = canvas_w, canvas_h
+        self.frames = [
+            self._translate(frame, dx, dy) for frame, dx, dy in zip(self.frames, dxs, dys)
+        ]
 
         self.alignment = {
             "mode": "registration" if self.opts.register else "anchor",
-            "scale_mode": self.opts.scale,
             "per_frame": [
                 {
                     "index": index,
-                    "scale": round(self.scale_factors[index], 4) if index < len(self.scale_factors) else 1.0,
                     "dx": round(dxs[index], 2),
                     "dy": round(dys[index], 2),
                     "ground": grounds[index],
@@ -421,18 +401,18 @@ class SheetBuilder:
             ],
         }
         # 用对齐后重新测得的锚点做残余偏移统计，作为验收指标。
-        self._measure_drift(center_ref, ground_ref)
-
         if self.opts.anchor == "bottom":
-            self.pivot = (round(self.canvas_w * 0.5), self.canvas_h - self.opts.pad)
+            self.pivot = (round(canvas_w * 0.5 + pad_left), round(ground_target + pad_top))
         else:
-            self.pivot = (round(self.canvas_w * 0.5), round(self.canvas_h * 0.5))
+            self.pivot = (round(canvas_w * 0.5 + pad_left), round(canvas_h * 0.5 + pad_top))
+        self._measure_drift(self.pivot[0], self.pivot[1])
 
-    def _measure_drift(self, center_ref: float, ground_ref: float) -> None:
+    def _measure_drift(self, target_x: float, target_y: float) -> None:
         """测量对齐后各帧锚点的残余离散度，写进对齐报告。
 
         对齐的目标是让所有帧的锚点落在同一位置，所以用各帧锚点相对
         目标画布位置的偏差的离散程度来衡量，而不是绝对距离。
+        target_x/target_y 是交付时 pivot 所在的坐标，与放置位移同一坐标系。
         """
         masks = [_alpha_mask(frame, self.opts.thresh) for frame in self.frames]
         boxes = [_largest_component_bbox(mask) or (0, 0, frame.width, frame.height)
@@ -440,15 +420,13 @@ class SheetBuilder:
         if self.opts.anchor == "bottom":
             grounds = [self._ground_line(mask, box) for mask, box in zip(masks, boxes)]
             centers = [self._centroid_x(mask, box) for mask, box in zip(masks, boxes)]
-            target_y = self.canvas_h - self.opts.pad
         else:
             grounds = [(box[1] + box[3]) * 0.5 for box in boxes]
             centers = [(box[0] + box[2]) * 0.5 for box in boxes]
-            target_y = self.canvas_h * 0.5
         if not grounds:
             return
         # 每帧锚点与目标位置的偏差，再统计这组偏差自身的离散度。
-        off_x = [c - self.canvas_w * 0.5 for c in centers]
+        off_x = [c - target_x for c in centers]
         off_y = [g - target_y for g in grounds]
         mean_x = sum(off_x) / len(off_x)
         mean_y = sum(off_y) / len(off_y)
@@ -517,7 +495,7 @@ class SheetBuilder:
                 padded = Image.new("RGBA", (self.canvas_w, self.canvas_h), (0, 0, 0, 0))
                 padded.paste(frame, (0, 0), frame)
                 frame = padded
-            # 先做边缘颜色外扩，再做缩放时就不会把透明像素混成黑边。
+            # 先把边缘颜色向外渗一圈：引擎侧缩放/mipmap 时才不会把透明区混成黑边。
             bled = self._bleed_edges(frame, radius=2)
             x = self.opts.gutter + index * (self.canvas_w + self.opts.gutter)
             # 每帧单独贴到透明层再合成，避免 alpha 叠加出现暗边。
@@ -527,20 +505,37 @@ class SheetBuilder:
         return sheet
 
     def _bleed_edges(self, img: Image.Image, radius: int = 2) -> Image.Image:
-        """把不透明像素颜色向外扩 radius 像素，防止缩放过滤出现黑边。"""
-        result = img.copy()
-        rgb = img.convert("RGB")
-        alpha = img.getchannel("A")
+        """把不透明像素的颜色向外渗 radius 像素，alpha 保持 0。
+
+        缩放/插值只看 RGB：透明区域的 RGB 若还是 (0,0,0)，边缘就会混出黑边。
+        这里逐圈把已有颜色的 RGB 拷贝到透明邻域，只改颜色不改 alpha，
+        可见轮廓完全不变，留给引擎侧缩放或 mipmap 使用时不出黑边。
+        """
+        if radius <= 0:
+            return img
+        rgba = img.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        color = rgba.convert("RGB")
+        # filled 标记“哪些像素已经有正确颜色”，逐圈向外扩张。
+        filled = alpha.point(lambda v: 255 if v > 0 else 0)
+        neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
         for _ in range(radius):
-            expanded = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-                layer.paste(rgb, (dx, dy))
-                layer.putalpha(alpha)
-                expanded = Image.alpha_composite(expanded, layer)
-            transparent = result.getchannel("A").point(lambda v: 0 if v > 0 else 255)
-            result = Image.composite(expanded, result, transparent)
-        return result
+            grown = filled.filter(ImageFilter.MaxFilter(3))
+            new_pixels = ImageChops.subtract(grown, filled)
+            if new_pixels.getbbox() is None:
+                break
+            picked = None
+            for dx, dy in neighbors:
+                layer = Image.new("RGB", rgba.size, (0, 0, 0))
+                layer.paste(color, (dx, dy))
+                valid = Image.new("L", rgba.size, 0)
+                valid.paste(filled, (dx, dy))
+                picked = layer if picked is None else Image.composite(layer, picked, valid)
+            color = Image.composite(picked, color, new_pixels)
+            filled = ImageChops.lighter(filled, new_pixels)
+        out = color.convert("RGBA")
+        out.putalpha(alpha)
+        return out
 
     def build_contact(self) -> Image.Image | None:
         """按 4 列排列所有帧，便于目视检查一致性。"""
@@ -578,8 +573,7 @@ class SheetBuilder:
         """计算帧尺寸范围与首末帧差异，作为验收指标。"""
         if len(self.frames) < 2:
             return {}
-        # 对齐后每帧都在同一张画布上，bboxes 还是缩放前算的，
-        # 这里按最终帧重新测量，指标才反映真正交付的图集。
+        # 按最终帧重新测量，指标反映的是真正交付的图集。
         boxes = []
         for frame in self.frames:
             mask = _alpha_mask(frame, self.opts.thresh)
@@ -596,9 +590,10 @@ class SheetBuilder:
 
     def _manifest(self, name: str, sheet: Image.Image) -> dict:
         """生成与引擎无关的图集描述。"""
+        # index 与文件名、issues 里的“第 N 帧”统一成 1 基，避免对着问题找不到文件。
         frames = [
             {
-                "index": index,
+                "index": index + 1,
                 "x": self.opts.gutter + index * (self.canvas_w + self.opts.gutter),
                 "y": self.opts.gutter,
                 "w": self.canvas_w,
@@ -674,8 +669,7 @@ class SheetBuilder:
                     padded_frames.append(padded)
                 self.frames = padded_frames
         else:
-            self.compute_bboxes()
-            self.uniform_scale()
+            # 只做对齐，不做任何缩放：交付帧的像素采样与模型输出完全一致。
             self.align_anchor()
             self.apply_lock_outline()
             self.quantize_palette()
@@ -689,7 +683,8 @@ class SheetBuilder:
         out.mkdir(parents=True, exist_ok=True)
         frame_paths = []
         for index, frame in enumerate(self.frames):
-            path = out / f"frame-{index}.png"
+            # 从 1 开始命名：issues 里说的“第 3 帧”就对应 frame-3.png。
+            path = out / f"frame-{index + 1}.png"
             frame.save(path)
             frame_paths.append(path)
         sheet_path = out / "spritesheet.png"

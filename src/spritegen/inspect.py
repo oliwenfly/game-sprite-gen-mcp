@@ -7,6 +7,8 @@ from statistics import median
 
 from PIL import Image
 
+from .sheet import grid_edges
+
 
 @dataclass
 class CellReport:
@@ -78,12 +80,25 @@ def inspect_grid(
     gutter: int = 0,
     thresh: int = 10,
 ) -> GridReport:
-    """按网格切分并统计每格内容。cell_w/cell_h 省略时按图片尺寸均分。"""
+    """按网格切分并统计每格内容。cell_w/cell_h 省略时按图片尺寸均分。
+
+    gutter > 0 时先扣掉所有间隔再均分剩下的空间，这样带间隔的瓦片图也能质检。
+    不传 gutter 时用的边界与 split_grid 完全一致（同一个 grid_edges），
+    否则质检看到的格子和真正切出来的帧会错位。
+    """
     if cols <= 0 or rows <= 0:
         raise ValueError("cols 与 rows 必须为正整数")
     rgba = img.convert("RGBA")
-    cw = cell_w or rgba.width // cols
-    ch = cell_h or rgba.height // rows
+    if cell_w or cell_h or gutter > 0:
+        cw = cell_w or max(1, (rgba.width - gutter * (cols + 1)) // cols)
+        ch = cell_h or max(1, (rgba.height - gutter * (rows + 1)) // rows)
+        xs = [gutter + col * (cw + gutter) for col in range(cols + 1)]
+        ys = [gutter + row * (ch + gutter) for row in range(rows + 1)]
+    else:
+        xs = grid_edges(rgba.width, cols)
+        ys = grid_edges(rgba.height, rows)
+        cw = xs[1] - xs[0]
+        ch = ys[1] - ys[0]
 
     cells: list[CellReport] = []
     widths: list[int] = []
@@ -92,9 +107,9 @@ def inspect_grid(
     full = 0
     for row in range(rows):
         for col in range(cols):
-            x = gutter + col * (cw + gutter)
-            y = gutter + row * (ch + gutter)
-            patch = rgba.crop((x, y, x + cw, y + ch))
+            patch = rgba.crop((xs[col], ys[row], xs[col + 1], ys[row + 1]))
+            cell_wide = patch.width
+            cell_tall = patch.height
             bbox = _cell_bbox(patch, thresh)
             if bbox is None:
                 empty += 1
@@ -106,9 +121,11 @@ def inspect_grid(
             widths.append(width)
             heights.append(height)
             # 内容贴到格子边缘说明角色被切到或没有居中，可能影响对齐。
-            touches = left <= 1 or top <= 1 or right >= cw - 1 or bottom >= ch - 1
+            touches = (
+                left <= 1 or top <= 1 or right >= cell_wide - 1 or bottom >= cell_tall - 1
+            )
             # 几乎铺满整格通常意味着背景没去掉，而不是角色真的这么大。
-            if width >= cw * 0.98 and height >= ch * 0.98:
+            if width >= cell_wide * 0.98 and height >= cell_tall * 0.98:
                 full += 1
             cells.append(
                 CellReport(

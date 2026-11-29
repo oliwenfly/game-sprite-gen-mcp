@@ -1,8 +1,8 @@
-"""图片后处理：纯色背景去除、alpha 裁边、左右无缝拼接。"""
+"""图片后处理：纯色背景去除、边缘去混色、透明底压平。"""
 
 from __future__ import annotations
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 # 洪水填充的标记色：用极少出现在角色上的品红，填充后刚好可作为“背景”掩码。
 MARKER = (255, 0, 255)
@@ -61,45 +61,41 @@ def remove_solid_background(img: Image.Image, tolerance: int = 18) -> Image.Imag
     marker = Image.new("RGB", rgb.size, MARKER)
     alpha = ImageChops.difference(rgb, marker).convert("L").point(lambda v: 0 if v == 0 else 255)
     rgba.putalpha(alpha)
-    return rgba
+    # 二值化后的最外圈仍是背景与角色的混色（白底就泛白），换成内侧颜色。
+    return defringe(rgba)
 
 
-def trim_alpha(img: Image.Image, pad: int = 0, max_side: int = 0, thresh: int = 0) -> Image.Image | None:
-    """按 alpha 裁掉空白边界，可选留边与限制最大边长。没有不透明像素时返回 None。"""
-    rgba = img.convert("RGBA")
-    # 先把 alpha 二值化再求包围盒，避免半透明羽化像素干扰裁边边界。
-    mask = rgba.getchannel("A").point(lambda v: 255 if v > thresh else 0)
-    bbox = mask.getbbox()
-    if not bbox:
-        return None
-    left = max(0, bbox[0] - pad)
-    top = max(0, bbox[1] - pad)
-    right = min(rgba.width, bbox[2] + pad)
-    bottom = min(rgba.height, bbox[3] + pad)
-    out = rgba.crop((left, top, right, bottom))
-    if max_side and max(out.size) > max_side:
-        scale = max_side / max(out.size)
-        out = out.resize((max(1, round(out.width * scale)), max(1, round(out.height * scale))), Image.LANCZOS)
+def defringe(rgba: Image.Image, ring: int = 1) -> Image.Image:
+    """把紧贴透明区的一圈像素换成内侧颜色，去掉背景混色留下的白边/彩边。
+
+    抠图后最外圈像素是“角色色 × 背景色”的混合，在白底下就是一层浅色光圈，
+    放到深色游戏背景里会非常明显。这里只改 RGB、不动 alpha：
+    可见轮廓和像素采样都不变，只是把那一圈的颜色换成角色自身的颜色。
+    """
+    alpha = rgba.getchannel("A")
+    filled = alpha.point(lambda v: 255 if v > 0 else 0)
+    if filled.getbbox() is None:
+        return rgba
+    color = rgba.convert("RGB")
+    neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+    for _ in range(max(1, ring)):
+        # 向内收缩一圈，两者相减正好得到“最外圈”。
+        core = filled.filter(ImageFilter.MinFilter(3))
+        edge = ImageChops.subtract(filled, core)
+        if edge.getbbox() is None:
+            break
+        picked = None
+        for dx, dy in neighbors:
+            layer = Image.new("RGB", rgba.size, (0, 0, 0))
+            layer.paste(color, (dx, dy))
+            valid = Image.new("L", rgba.size, 0)
+            valid.paste(core, (dx, dy))
+            picked = layer if picked is None else Image.composite(layer, picked, valid)
+        color = Image.composite(picked, color, edge)
+        filled = core
+    out = color.convert("RGBA")
+    out.putalpha(alpha)
     return out
-
-
-def make_seamless(img: Image.Image, out_size: tuple[int, int] | None = None, top: int = 0) -> Image.Image:
-    """左半部分与其镜像拼接成左右可平铺的图，可选缩放到目标尺寸并在顶部留空。"""
-    rgba = img.convert("RGBA")
-    w, h = rgba.size
-    # 取左半部分和它的水平镜像拼成整图，左右边缘的像素因此天然衔接。
-    half = rgba.crop((0, 0, w // 2, h))
-    mirrored = Image.new("RGBA", (w, h))
-    mirrored.paste(half, (0, 0))
-    mirrored.paste(half.transpose(Image.FLIP_LEFT_RIGHT), (w // 2, 0))
-
-    if not out_size:
-        return mirrored
-    out_w, out_h = out_size
-    body = mirrored.resize((out_w, max(1, out_h - top)), Image.LANCZOS)
-    canvas = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-    canvas.paste(body, (0, top))
-    return canvas
 
 
 def flatten(img: Image.Image, color: tuple[int, int, int, int] = (255, 255, 255, 255)) -> Image.Image:

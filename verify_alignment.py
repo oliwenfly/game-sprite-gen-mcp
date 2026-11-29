@@ -115,30 +115,31 @@ def main() -> int:
     offsets = [(0, 0), (7, -5), (-6, 4), (3, 9), (-9, -3), (5, 6)]
     frames = [shifted(base, dx, dy) for dx, dy in offsets]
     r1 = run_case("[1] 纯位移（注入最大 9px）", frames,
-                  BuildOptions(anchor="bottom", scale="none", register=True, smooth=0))
+                  BuildOptions(anchor="bottom", register=True, smooth=0))
     expect("接地线跨度 <= 2px", r1["spread_y"] <= 2)
     expect("水平质心跨度 <= 2px", r1["spread_x"] <= 2)
 
-    # 场景 2：位移 + 缩放，开启 frame 归一化。
+    # 场景 2：位移 + 帧内大小不一。现在不做尺寸归一化，只做平移对齐：
+    # 纯平移部分配准能完全吃掉，剩下的是“角色本身画大画小”的差，
+    # 这部分平移无法修正，残差就等于尺寸差本身。这里只观察，不判定。
     mixed = []
     for i, (dx, dy) in enumerate(offsets):
         factor = [1.0, 1.06, 0.95, 1.08, 0.94, 1.03][i]
         mixed.append(scaled(shifted(base, dx, dy), factor))
-    r2 = run_case("[2] 位移 + 缩放（scale=frame）", mixed,
-                  BuildOptions(anchor="bottom", scale="frame", register=True, smooth=0))
-    expect("接地线跨度 <= 3px", r2["spread_y"] <= 3)
-    expect("水平质心跨度 <= 3px", r2["spread_x"] <= 3)
+    r2 = run_case("[2] 位移 + 帧内大小不一（不做归一化，只观察）", mixed,
+                  BuildOptions(anchor="bottom", register=True, smooth=0))
+    print("  （角色大小不一致本身平移修不了，残差即尺寸差，不判定通过与否）")
 
     # 场景 3：关闭配准，只靠锚点，作为对照。
-    r3 = run_case("[3] 对照：关闭配准（scale=frame, register=False）", mixed,
-                  BuildOptions(anchor="bottom", scale="frame", register=False, smooth=0))
+    r3 = run_case("[3] 对照：关闭配准（register=False）", mixed,
+                  BuildOptions(anchor="bottom", register=False, smooth=0))
     print("  （对照项，不判定通过与否）")
 
     # 场景 4：单帧离群跳变，检验配准能否把它拉回。
     jumpy = [shifted(base, 0, 0) for _ in range(6)]
     jumpy[3] = shifted(base, 18, 12)  # 第 4 帧突然偏移
     r4 = run_case("[4] 单帧跳变（第 4 帧 +18/+12）", jumpy,
-                  BuildOptions(anchor="bottom", scale="none", register=True, smooth=1))
+                  BuildOptions(anchor="bottom", register=True, smooth=1))
     expect("跳变帧被拉回，跨度 <= 3px", r4["spread_y"] <= 3 and r4["spread_x"] <= 3)
 
     print("\n=== 汇总 ===")

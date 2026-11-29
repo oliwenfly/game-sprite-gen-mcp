@@ -126,7 +126,6 @@ def build_spritesheet(
     cols: int = 2,
     rows: int = 2,
     anchor: str = "bottom",
-    target_h: int = 0,
     pad: int = 0,
     palette: int = 0,
     fps: int = 10,
@@ -134,19 +133,18 @@ def build_spritesheet(
     gutter: int = 4,
     raw: bool = False,
     split: str = "auto",
-    scale: str = "frame",
     register: bool = True,
     smooth: int = 1,
     overlay: bool = True,
     thresh: int = 32,
 ) -> list:
-    """Assemble an existing grid image (or several) into an aligned sprite sheet: split cells, uniform scale, anchor alignment, outline locking, palette quantization, then export spritesheet.png, frames, manifest.json and a GIF preview.
+    """Assemble an existing grid image (or several) into an aligned sprite sheet: split cells, anchor alignment, outline locking, palette quantization, then export spritesheet.png, frames, manifest.json and a GIF preview.
 
     This tool only processes local images; it never calls the image-generation API. The GIF preview is always exported and cannot be disabled. The output folder name is generated automatically, so repeated runs never overwrite each other; the absolute path of every artifact is returned.
 
-    `inputs` accepts a single grid image, several grid images, or already-separated frames. `split` controls how they are read: "auto" (default) splits a single input into cols x rows and treats multiple inputs as already-separated frames; "grid" always splits every input; "none" never splits.
+    `inputs` accepts a single grid image, several grid images, or already-separated frames. `split` controls how they are read: "auto" (default) splits a single input into cols x rows and treats multiple inputs as already-separated frames; "grid" always splits every input; "none" never splits. Cell boundaries are computed by exact proportional division, so no pixels are dropped even when the image size is not divisible by the grid.
 
-    Alignment quality: `scale` picks how frame sizes are normalized ("frame" resizes each frame to the median height, clamped to +/-10% so real crouches survive; "global" applies one factor to all; "none" disables it). `register` uses mask cross-correlation to snap every frame onto frame 1, which removes drift that bbox anchors miss. `smooth` filters single-frame anchor jumps (0 disables). `overlay` also exports overlay.png with all frames tinted and stacked, so residual misalignment is visible at a glance. The alignment report (per-frame dx/dy/scale, max_drift_px, rms_drift_px, verdict) is written into manifest.json."""
+    Frames are NEVER rescaled: delivered pixels are the original pixels, only translated. Alignment quality: `register` uses mask cross-correlation to snap every frame onto frame 1, which removes drift that bbox anchors miss. `smooth` filters single-frame anchor jumps (0 disables). `overlay` also exports overlay.png with all frames tinted and stacked, so residual misalignment is visible at a glance. The alignment report (per-frame dx/dy, max_drift_px, rms_drift_px, verdict) is written into manifest.json."""
     settings = _local_settings()
     files = _collect(inputs, settings.root_dir)
     frames: list[PILImage.Image] = []
@@ -170,14 +168,12 @@ def build_spritesheet(
         cols=cols,
         rows=rows,
         anchor=anchor,
-        target_h=target_h,
         pad=pad,
         palette=palette,
         fps=fps,
         loop=loop,
         gutter=gutter,
         raw=raw,
-        scale=scale,
         register=register,
         smooth=smooth,
         overlay=overlay,
@@ -194,8 +190,10 @@ def build_spritesheet(
         "spritesheet": str(result.spritesheet),
         "manifest": str(result.manifest),
         "contact": str(result.contact) if result.contact else None,
+        "overlay": str(result.overlay) if result.overlay else None,
         "gif": str(result.gif) if result.gif else None,
         "metrics": result.metrics,
+        "alignment": result.alignment,
     }
     return _with_preview(payload, result.contact or result.spritesheet)
 
@@ -329,9 +327,9 @@ def generate_animation(
     - State amplitudes as numbers ("shoulders rise by 1/10 of head height"), never "slightly", "barely" or "very subtle" — those words make the model barely move at all.
     - Omit `motions` only when you deliberately want the image model to invent the timing; coherence and loop closure are then not guaranteed.
 
-    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet with each character normalized to 250 px tall. The output folder name is generated automatically, so repeated calls never overwrite each other; the absolute path of every artifact is returned.
+    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet. Cells are split exactly and frames are never rescaled, so each delivered frame keeps the native cell resolution. The output folder name is generated automatically, so repeated calls never overwrite each other; the absolute path of every artifact is returned.
 
-    The result is checked before it is returned: empty cells, cells touching their edges, frame size spread, character identity across frames (subject area, aspect ratio, silhouette overlap) and motion coherence (adjacent-frame step differences, loop seam). Problems are reported in `issues` with the offending frame number; `ok` is false when any check fails, including alignment drift above 3 px. Exports spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>."""
+    The result is checked before it is returned: empty cells, cells touching their edges, frame size spread, character identity across frames (subject area, aspect ratio, silhouette overlap) and motion coherence (adjacent-frame step differences, loop seam). Coherence is measured on aligned frames, so a character merely being drawn off-centre inside a cell is not mistaken for a broken animation. Problems are reported in `issues` with the offending frame number (1-based, matching frame-<n>.png); `ok` is false when any check fails, including alignment drift above 4 px. Exports spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>."""
     pipeline = SpritePipeline(settings=_settings())
     options = BuildOptions(
         cols=ANIMATION_COLS,
@@ -340,7 +338,6 @@ def generate_animation(
         fps=fps,
         loop=True,
         gutter=4,
-        scale="frame",
         register=True,
         smooth=1,
         overlay=True,
@@ -385,11 +382,11 @@ def edit_animation(
 
     `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 8 cells. Write it in English and describe what moves; use 图1/图2/图3 to point at a specific reference image when needed. Everything else (art style, character design, outfit, colors) is inherited from the references, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
 
-    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet with each character normalized to 250 px tall. The output folder name is generated automatically, so repeated calls never overwrite each other.
+    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet. Frames are never rescaled — each delivered frame keeps the native cell resolution and only gets translated. The output folder name is generated automatically, so repeated calls never overwrite each other.
 
-    Because the model repaints the grid, the result is checked afterwards: empty cells, cells touching their edges, frame size spread, character identity across frames and motion coherence. The whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt, and the problems are reported in `issues` with the offending frame number. The sheet is then split strictly into 512x512 cells; overflowing content is a quality failure, never borrowed from a neighbouring cell.
+    Because the model repaints the grid, the result is checked afterwards: empty cells, cells touching their edges, frame size spread, character identity across frames and motion coherence. The whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt, and the problems are reported in `issues` with the offending frame number. The sheet is then split strictly into equal cells with exact proportional boundaries; overflowing content is a quality failure, never borrowed from a neighbouring cell.
 
-    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference-1.png / reference-2.png / reference-3.png (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
+    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference-1.<ext> / reference-2.<ext> / reference-3.<ext> (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png (numbered from 1), contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
 
     Alignment: every frame is cross-correlated onto frame 1, so all frames stay anchored to each other instead of drifting. The alignment report is written into manifest.json and returned as `alignment`; an rms drift above 4 px makes `ok` false."""
     settings = _settings()
@@ -401,7 +398,6 @@ def edit_animation(
         fps=fps,
         loop=True,
         gutter=4,
-        scale="frame",
         register=True,
         smooth=1,
         overlay=True,

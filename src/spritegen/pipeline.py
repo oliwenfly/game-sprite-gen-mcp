@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import imageops
-from .api import ImageAPIError, ImageClient, load_image, prepare_reference
+from .api import ImageAPIError, ImageClient, load_image, prepare_reference, sniff_image
 from .coherence import CoherenceReport, inspect_coherence
 from .config import Settings, auto_name, load_settings, resolve_asset_dir
 from .inspect import GridReport, inspect_grid, quality_issues
@@ -23,18 +23,37 @@ ANIMATION_FRAMES = 8
 ANIMATION_COLS = 4
 ANIMATION_ROWS = 2
 
-# 生成画布同样写死：4×2 网格每格 512×512，角色在单格里足够大，
-# 交付缩到 250px 仍是降采样。这个值不进配置文件，调用方也改不了。
+# 生成画布：4×2 网格，首选 2048×1024（每格 512×512）。
+# 部分网关只接受自己支持的尺寸，拒绝时会按下面的候选表降级一次，
+# 只要比例仍是 4:2，等分切格就依然成立。
 ANIMATION_CANVAS = (2048, 1024)
 ANIMATION_CANVAS_SIZE = "2048x1024"
+ANIMATION_CANVAS_FALLBACKS = (ANIMATION_CANVAS_SIZE, "1536x1024")
+
+# 画布比例容差：很多网关不接受 2048x1024，会按自己支持的最大尺寸返回
+# （例如 1536x1024）。只要比例仍是 4:2，等分切格依然成立，没必要直接失败；
+# 比例真不对才报错，因为那意味着模型没按 4×2 排版。
+ANIMATION_ASPECT_TOLERANCE = 0.03
+
+# 只有错误信息里点到这两个参数，才认为透明参数本身不被支持。
+ALPHA_PARAM_HINT = re.compile(r"background|output_format|output format|transparent", re.IGNORECASE)
 
 
-def require_animation_canvas(image: Image.Image) -> None:
-    """画布不是固定 2048×1024 就直接失败，绝不拉伸或重切错误画布。"""
-    if image.size != ANIMATION_CANVAS:
+def require_animation_canvas(
+    image: Image.Image,
+    cols: int = ANIMATION_COLS,
+    rows: int = ANIMATION_ROWS,
+) -> None:
+    """校验画布比例是 cols:rows（实际像素尺寸不限），绝不拉伸或重切错误画布。"""
+    if image.height <= 0:
+        raise ImageAPIError(f"生成画布尺寸异常：{image.width}×{image.height}")
+    expected = cols / rows
+    actual = image.width / image.height
+    if abs(actual - expected) / expected > ANIMATION_ASPECT_TOLERANCE:
         raise ImageAPIError(
-            f"生成画布是 {image.width}×{image.height}，序列帧固定要求 "
-            f"{ANIMATION_CANVAS[0]}×{ANIMATION_CANVAS[1]}（4×2 每格 512×512）。"
+            f"生成画布是 {image.width}×{image.height}（宽高比 {actual:.2f}），"
+            f"序列帧要求 {cols}:{rows}（宽高比 {expected:.2f}）的画布，"
+            f"例如 {ANIMATION_CANVAS[0]}×{ANIMATION_CANVAS[1]}。"
             "本地不会拉伸或重切错误画布，请重试。"
         )
 
@@ -64,9 +83,8 @@ def with_reference_labels(prompt: str, count: int) -> str:
     )
 
 
-# 交付时角色的标准身高（像素）。手机上一个角色 250px 足够清晰，
-# PC 端放大到 375px 仍然锐利；再高只是浪费显存，再低会糊掉细节。
-ANIMATION_CHAR_HEIGHT = 250
+# 交付帧不做任何缩放：模型输出的像素采样原样保留，只做对齐与拼接。
+# 因此这里没有“目标身高”，角色在游戏里多大由生成时的画布与模型画多大决定。
 
 # 对齐残差门槛（rms，像素）。合格样本实测约 1.7，画歪的样本 6.4 以上。
 # 用 rms 而不是 max：max 只反映最差一帧，而抬脚、跳跃这类姿势本就该偏离地面线。
@@ -285,11 +303,29 @@ class SpritePipeline:
         try:
             return method(*args, **extra, **kwargs)
         except ImageAPIError as exc:
-            # 只有客户端错误（参数不被接受）才降级；5xx 是真故障，应当直接抛出。
+            # 只有“明确像是这两个参数不被接受”的 4xx 才降级；5xx 是真故障直接抛。
+            # 尺寸不支持、内容审核、限流同样是 4xx，但它们跟透明参数无关，
+            # 去掉 background 再试一次只会白花一次请求，还会静默关掉透明输出。
             if not extra or not exc.status or not 400 <= exc.status < 500:
+                raise
+            if not ALPHA_PARAM_HINT.search(str(exc)):
                 raise
             self._alpha_params_unsupported = True
             return method(*args, **kwargs)
+
+    def _call_with_size_fallback(self, method, *args, use_alpha: bool, **kwargs):
+        """尺寸不被网关接受时按候选表降级重试，比例仍是 4:2 就能正常切格。"""
+        last: ImageAPIError | None = None
+        for size in ANIMATION_CANVAS_FALLBACKS:
+            try:
+                return self._call_with_alpha(method, *args, use_alpha=use_alpha, size=size, **kwargs)
+            except ImageAPIError as exc:
+                # 只有错误信息确实在说 size，才认为是尺寸不被支持，换下一个尺寸。
+                if not exc.status or not 400 <= exc.status < 500 or "size" not in str(exc).lower():
+                    raise
+                last = exc
+        assert last is not None
+        raise last
 
     @staticmethod
     def compose_prompt(
@@ -357,19 +393,16 @@ class SpritePipeline:
     ) -> AnimationResult:
         """生成固定 8 帧（4×2）的序列帧，质检不合格时重试。
 
-        帧数、网格、生成画布、交付身高都是常量，调用方无法通过参数或提示词改掉。
+        帧数与网格是常量，调用方无法通过参数或提示词改掉。
         motions 只是可选的关键帧提词：给了就按编号注入，不给就让模型自由发挥。
         产物目录名自动随机生成，调用方不能指定，也就不会覆盖已有产物。
+        交付帧不做缩放，尺寸就是生成画布等分后的格子大小。
         """
         self.settings.require_key()
         cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
-        # 固定交付身高：这是"角色在游戏里多大"的唯一决定项，必须真正生效。
-        if opts.target_h <= 0:
-            opts.target_h = ANIMATION_CHAR_HEIGHT
-        if opts.fps == 10 and fps != 10:
-            opts.fps = fps
+        opts.fps = fps
         use_alpha = self.settings.transparent if transparent is None else transparent
 
         asset_name = auto_name("anim")
@@ -378,30 +411,36 @@ class SpritePipeline:
 
         best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
         attempts = 0
+        canvas_error: ImageAPIError | None = None
         for attempt in range(max(0, retries) + 1):
             attempts = attempt + 1
             text = self.compose_prompt(prompt, cols, rows, use_alpha, motions)
             # 重试时追加更明确的约束，引导模型修正空格、跨格与尺寸不一致。
             if attempt > 0:
                 text += RETRY_HINT.format(cols=cols, rows=rows)
-            blobs, used_model = self._call_with_alpha(
+            blobs, used_model = self._call_with_size_fallback(
                 self.client.generate,
                 text,
                 use_alpha=use_alpha,
-                size=ANIMATION_CANVAS_SIZE,
                 quality=quality,
                 model=model,
                 n=1,
             )
             base = load_image(blobs[0])
-            require_animation_canvas(base)
-            image = imageops.remove_solid_background(base) if remove_bg else base
+            try:
+                require_animation_canvas(base)
+            except ImageAPIError as exc:
+                # 画布比例不对是这次画错了，留着余下的重试次数比直接失败更划算。
+                canvas_error = exc
+                continue
+            image = self._key_out(base, remove_bg)
             report = inspect_grid(image, cols, rows, thresh=opts.thresh)
             issues = quality_issues(report, max_deviation)
             # 结构过关才值得跑一致性检查：空帧、满格这些问题会让后续统计失真。
             coherence: CoherenceReport | None = None
             if not issues:
-                coherence = self._check_frames(image, cols, rows, opts.thresh, opts.loop)
+                frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
+                coherence = self._check_frames(frames, opts.thresh, opts.loop)
                 issues = list(coherence.issues)
             # 记录问题数最少的一版，即使最终都不合格也输出其中最好的结果。
             if best is None or len(issues) < len(best[2]):
@@ -409,7 +448,8 @@ class SpritePipeline:
             if not issues:
                 break
 
-        assert best is not None
+        if best is None:
+            raise canvas_error or ImageAPIError("生成失败：没有拿到可用的画布")
         image, report, issues, used_model, coherence = best
         # 保留去背后的原始网格图，方便后续追溯或重新构建。
         source = target / "source.png"
@@ -417,7 +457,7 @@ class SpritePipeline:
 
         frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
         built: BuildResult = SheetBuilder(opts).build(frames, target, asset_name, gif=True)
-        # 对齐残差是交付质量的硬指标：抖动超过 3px 的图集不该被当成成功。
+        # 对齐残差是交付质量的硬指标：rms 抖动超过 ALIGNMENT_RMS_LIMIT 的图集不该被当成成功。
         issues = list(issues) + self._alignment_issues(built.alignment)
 
         return AnimationResult(
@@ -441,20 +481,29 @@ class SpritePipeline:
         )
 
     @staticmethod
-    def _check_frames(
-        image: Image.Image,
-        cols: int,
-        rows: int,
-        thresh: int,
-        loop: bool,
-    ) -> CoherenceReport:
-        """拆帧后跑一致性/连贯性检查。
+    def _key_out(base: Image.Image, remove_bg: bool) -> Image.Image:
+        """去背决策：调用方关掉去背、但模型没给透明通道时仍然去背。
 
-        这里必须先拆帧再检查：一致性看的是"每格是不是同一个角色"，
-        在整张网格上直接量会被格子间距干扰。
+        否则整张网格保留背景，质检必然报“每格铺满、背景未去除”，
+        白白多烧几轮生图，最后还交付一张带背景的图集。
         """
-        frames, _ = split_grid(image, cols, rows, thresh=thresh)
-        return inspect_coherence(frames, thresh=thresh, loop=loop)
+        if not remove_bg or imageops.has_alpha(base):
+            return base
+        return imageops.remove_solid_background(base)
+
+    @staticmethod
+    def _check_frames(frames: list[Image.Image], thresh: int, loop: bool) -> CoherenceReport:
+        """对齐后再跑一致性/连贯性检查。
+
+        必须先拆帧：一致性看的是"每格是不是同一个角色"，在整张网格上量会被
+        格子间距干扰。还必须先对齐：模型把角色在格内画偏二三十像素时，
+        未对齐的相邻帧差异会把“位移”算成“动作跳变”，剪影重合度也被压低，
+        于是误报、多烧一次完整生图。这里只在内存里对齐，不落盘。
+        """
+        builder = SheetBuilder(BuildOptions(thresh=thresh, register=True))
+        builder.frames = [frame.copy() for frame in frames]
+        builder.align_anchor()
+        return inspect_coherence(builder.frames, thresh=thresh, loop=loop)
 
     @staticmethod
     def _alignment_issues(alignment: dict) -> list[str]:
@@ -500,17 +549,15 @@ class SpritePipeline:
 
         参考图支持 1~3 张，按上传顺序在提示词里标成图1、图2、图3；
         无论几张都只发一次 /v1/images/edits，成本与帧数无关。
-        帧数、网格与画布同样是固定 8 帧 4×2、2048×1024，产物目录名自动随机生成。
+        帧数与网格固定 8 帧 4×2，产物目录名自动随机生成。
+        交付帧不做缩放，尺寸就是生成画布等分后的格子大小。
         """
         self.settings.require_key()
         sources = reference_paths(reference)
         cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
-        if opts.target_h <= 0:
-            opts.target_h = ANIMATION_CHAR_HEIGHT
-        if opts.fps == 10 and fps != 10:
-            opts.fps = fps
+        opts.fps = fps
         asset_name = auto_name("anim")
         target = resolve_asset_dir(self.settings, asset_name, "anim")
         target.mkdir(parents=True, exist_ok=True)
@@ -523,7 +570,9 @@ class SpritePipeline:
             blob, _ = prepare_reference(source.read_bytes(), f"图{index} {source.name} ")
             ref_blobs.append(blob)
             # 存一份实际上传的字节供追溯；未缩放时与用户给的字节完全一致。
-            ref_path = target / f"reference-{index}.png"
+            # 扩展名按真实字节判断，JPEG 参考图不会被写成 .png 骗人。
+            ext, _ = sniff_image(blob)
+            ref_path = target / f"reference-{index}.{ext}"
             ref_path.write_bytes(blob)
             ref_paths.append(ref_path)
 
@@ -538,26 +587,32 @@ class SpritePipeline:
 
         best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
         attempts = 0
+        canvas_error: ImageAPIError | None = None
         for attempt in range(max(0, retries) + 1):
             attempts = attempt + 1
             text = prompt_body if attempt == 0 else prompt_body + SHEET_RETRY_HINT
-            blobs, used_model = self._call_with_alpha(
+            blobs, used_model = self._call_with_size_fallback(
                 self.client.edit,
                 text,
                 ref_blobs,
                 use_alpha=use_alpha,
-                size=ANIMATION_CANVAS_SIZE,
                 quality=quality,
                 model=model,
             )
             base = load_image(blobs[0])
-            require_animation_canvas(base)
-            image = imageops.remove_solid_background(base) if remove_bg else base
+            try:
+                require_animation_canvas(base)
+            except ImageAPIError as exc:
+                # 画布比例不对是这次画错了，留着余下的重试次数比直接失败更划算。
+                canvas_error = exc
+                continue
+            image = self._key_out(base, remove_bg)
             report = inspect_grid(image, cols, rows, thresh=opts.thresh)
             issues = quality_issues(report, max_deviation)
             coherence: CoherenceReport | None = None
             if not issues:
-                coherence = self._check_frames(image, cols, rows, opts.thresh, opts.loop)
+                frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
+                coherence = self._check_frames(frames, opts.thresh, opts.loop)
                 issues = list(coherence.issues)
             # 记录问题数最少的一版，即使都不合格也输出其中最好的结果。
             if best is None or len(issues) < len(best[2]):
@@ -565,7 +620,8 @@ class SpritePipeline:
             if not issues:
                 break
 
-        assert best is not None
+        if best is None:
+            raise canvas_error or ImageAPIError("生成失败：没有拿到可用的画布")
         image, report, issues, used_model, coherence = best
         # 保留整张网格原图，方便追溯或重新切帧。
         source_path = target / "source.png"

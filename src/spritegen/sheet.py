@@ -16,7 +16,7 @@ from .imageops import flatten
 class BuildOptions:
     """图集构建参数。"""
 
-    cols: int = 2
+    cols: int = 4
     rows: int = 2
     anchor: str = "bottom"
     target_h: int = 0
@@ -32,6 +32,7 @@ class BuildOptions:
     # frame：每帧按自身稳健身高归一化；global：所有帧同一系数；none：不缩放。
     scale: str = "frame"
     # 每帧缩放系数的钳制范围，避免把真实的下蹲/跳跃强行拉平。
+    # 仅在未指定 target_h 时生效；给了目标身高就按目标算，不再钳制。
     scale_min: float = 0.9
     scale_max: float = 1.1
     # 是否用掩码互相关做精修（比纯 bbox 锚点稳得多）。
@@ -40,8 +41,9 @@ class BuildOptions:
     smooth: int = 1
     # 是否额外导出 overlay.png（所有帧轮廓叠加），用于目视检查残余偏移。
     overlay: bool = True
-    # 可选基准帧：edit_animation 传入参考图，让所有帧对齐到它而不是第 1 帧。
-    reference_frame: Image.Image | None = None
+    # 对齐时画布四周额外留出的余量比例。留多了会撑大交付宽度，
+    # 单行多帧时尤其明显，所以做成可配。
+    margin_ratio: float = 0.15
 
 
 @dataclass
@@ -107,12 +109,12 @@ def split_grid(
     rows: int,
     *,
     thresh: int = 32,
-    adaptive: bool = True,
 ) -> tuple[list[Image.Image], tuple[int, int]]:
-    """把网格图按 cols×rows 拆成单帧，返回帧列表与单格尺寸。
+    """按等分网格严格切图，返回帧列表与单格尺寸。
 
-    adaptive 为真时按每格内容的实际包围盒重新定界，避免模型没有严格居中
-    导致角色被格子边界切掉；格间留出原图等分得到的固定步长。
+    序列帧画布固定 2048×1024、4×2 网格，每格就是 512×512。这里只取格内像素，
+    不再用自适应窗口跨到邻格：模型把尾巴画越界是质检问题，应该报 issue 并重跑，
+    不能靠把相邻格内容切进来假装修好。`thresh` 仅为兼容旧调用保留。
     """
     if cols <= 0 or rows <= 0:
         raise ValueError("cols 与 rows 必须为正整数")
@@ -122,54 +124,12 @@ def split_grid(
     if cw == 0 or ch == 0:
         raise ValueError(f"图片 {rgba.size} 太小，无法切分为 {cols}×{rows} 网格")
 
-    if not adaptive:
-        frames = [
-            rgba.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
-            for row in range(rows)
-            for col in range(cols)
-        ]
-        return frames, (cw, ch)
-
-    # 自适应：先按格子取内容包围盒，再把所有格子的包围盒对齐到统一尺寸。
-    boxes: list[tuple[int, int, int, int] | None] = []
-    for row in range(rows):
-        for col in range(cols):
-            cell = rgba.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
-            boxes.append(_largest_component_bbox(_alpha_mask(cell, thresh)))
-
-    valid = [box for box in boxes if box]
-    if not valid:
-        # 整张图都没有实体像素，退回等分切法，让后续质检报告空帧。
-        frames = [
-            rgba.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
-            for row in range(rows)
-            for col in range(cols)
-        ]
-        return frames, (cw, ch)
-
-    # 每格向外扩一点余量，保证不切到抗锯齿边缘；再统一到同一尺寸。
-    margin = max(2, round(min(cw, ch) * 0.04))
-    widths = [min(cw, (b[2] - b[0]) + margin * 2) for b in valid]
-    heights = [min(ch, (b[3] - b[1]) + margin * 2) for b in valid]
-    out_w = max(widths)
-    out_h = max(heights)
-
-    frames = []
-    for index, box in enumerate(boxes):
-        row, col = divmod(index, cols)
-        origin_x, origin_y = col * cw, row * ch
-        if box is None:
-            frames.append(Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0)))
-            continue
-        left, top, right, bottom = box
-        cx, cy = (left + right) / 2 + origin_x, (top + bottom) / 2 + origin_y
-        # 以内容中心为中心开一个 out_w×out_h 的窗口，允许跨出原格子边界。
-        x0 = round(cx - out_w / 2)
-        y0 = round(cy - out_h / 2)
-        patch = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-        patch.paste(rgba.crop((x0, y0, x0 + out_w, y0 + out_h)), (0, 0))
-        frames.append(patch)
-    return frames, (out_w, out_h)
+    frames = [
+        rgba.crop((col * cw, row * ch, (col + 1) * cw, (row + 1) * ch))
+        for row in range(rows)
+        for col in range(cols)
+    ]
+    return frames, (cw, ch)
 
 
 class SheetBuilder:
@@ -200,10 +160,13 @@ class SheetBuilder:
     def uniform_scale(self) -> None:
         """按 scale 策略归一化每帧尺寸，消除模型画大画小的帧间差异。
 
-        - frame：每帧按自身稳健身高缩放到同一目标身高，系数钳制在
-          [scale_min, scale_max]，避免把真实的下蹲/跳跃强行拉平；
+        - frame：每帧按自身稳健身高缩放到同一目标身高；
         - global：所有帧用同一个系数，保持真实动作幅度；
         - none：不缩放。
+
+        指定 target_h 时严格缩到目标身高，不再套用钳制区间：用户要的是
+        "角色交付后就这么高"，把它钳在 0.9 会让 target_h 名不副实。
+        只有未指定目标时，才用钳制区间挡住姿势导致的身高变化。
         """
         if not self.frames:
             return
@@ -211,10 +174,13 @@ class SheetBuilder:
         if not heights or max(heights) <= 0:
             return
 
-        # 目标身高：用户显式给了 target_h 就用它，否则取各帧身高中位数。
-        target = self.opts.target_h if self.opts.target_h > 0 else float(sorted(heights)[len(heights) // 2])
-
         if self.opts.scale == "none":
+            return
+
+        # 目标身高：用户显式给了 target_h 就用它，否则取各帧身高中位数。
+        explicit_target = self.opts.target_h > 0
+        target = float(self.opts.target_h) if explicit_target else float(sorted(heights)[len(heights) // 2])
+        if target <= 0:
             return
 
         if self.opts.scale == "global":
@@ -222,11 +188,15 @@ class SheetBuilder:
             factor = target / max(heights) if max(heights) else 1.0
             factors = [factor] * len(self.frames)
         else:
-            # frame：每帧独立归一化，再用钳制区间挡住姿势导致的高度变化。
             factors = []
             for height in heights:
                 raw = target / height if height else 1.0
-                factors.append(min(self.opts.scale_max, max(self.opts.scale_min, raw)))
+                if explicit_target:
+                    # 显式目标身高：直接采用，允许大幅缩小或放大。
+                    factors.append(raw)
+                else:
+                    # 未指定目标：用钳制区间挡住姿势导致的高度变化。
+                    factors.append(min(self.opts.scale_max, max(self.opts.scale_min, raw)))
 
         self.scale_factors = factors
         if all(abs(f - 1.0) < 1e-6 for f in factors):
@@ -372,7 +342,7 @@ class SheetBuilder:
         # 余量按互相关搜索范围与 pad 共同决定，保证最大可能的位移也放得下。
         max_w = max(frame.width for frame in self.frames)
         max_h = max(frame.height for frame in self.frames)
-        margin = max(8, round(min(max_w, max_h) * 0.15)) + self.opts.pad
+        margin = max(8, round(min(max_w, max_h) * max(0.0, self.opts.margin_ratio))) + self.opts.pad
         self.canvas_w = max_w + margin * 2
         self.canvas_h = max_h + margin * 2
 
@@ -402,17 +372,11 @@ class SheetBuilder:
         dys = [base_dy] * len(self.frames)
 
         if self.opts.register and len(self.frames) > 1:
-            # 互相关精修：以基准帧为参照估计每帧的相对位移。
-            # edit_animation 会传入参考图作基准，保证所有帧都贴着同一张底图，
-            # 而不是相对第 1 帧漂移。
+            # 互相关精修：以第 1 帧为参照估计每帧的相对位移。
+            # 所有帧出自同一张网格、同一个角色，彼此姿势接近，配准才有效；
+            # 若拿一张外部参考图当基准，等于拿不同姿势比形状，算出来是噪声。
             search = max(2, round(min(self.canvas_w, self.canvas_h) * 0.06))
             base_mask = masks[0]
-            if self.opts.reference_frame is not None:
-                ref = self.opts.reference_frame.convert("RGBA")
-                # 参考图尺寸可能和帧不同，先缩放到同尺寸再取掩码。
-                if ref.size != self.frames[0].size:
-                    ref = ref.resize(self.frames[0].size, Image.LANCZOS)
-                base_mask = _alpha_mask(ref, self.opts.thresh)
             dxs = [base_dx]
             dys = [base_dy]
             for index in range(1, len(self.frames)):

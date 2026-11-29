@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,8 @@ DEFAULTS = {
     "model": "gpt-image-2.5",
     "quality": "auto",
     "outDir": "generated/sprites",
-    "timeoutMs": 180000,
+    # 生图单次请求的真实耗时在 1~3 分钟，频繁触碰客户端上限，这里统一放宽到 10 分钟。
+    "timeoutMs": 600000,
     "transparent": False,
 }
 
@@ -137,6 +140,16 @@ def safe_name(name: str, fallback: str = "asset") -> str:
 def resolve_asset_dir(settings: Settings, name: str, fallback: str = "asset") -> Path:
     """单个产物的专属目录：outDir/<name>，避免不同作品互相覆盖。"""
     return resolve_out_dir(settings) / safe_name(name, fallback)
+
+
+def auto_name(prefix: str = "anim") -> str:
+    """生成一个不会撞名的产物名。
+
+    时间戳在前便于按时间排序，随机后缀避免同一秒内并发调用互相覆盖。
+    调用方不传名字，也就不存在覆盖别人产物的可能。
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{prefix}-{stamp}-{secrets.token_hex(2)}"
 
 
 def load_settings(root: str | Path | None = None) -> Settings:

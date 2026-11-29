@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 
 import httpx
 from PIL import Image
@@ -30,30 +31,13 @@ class ImageAPIError(RuntimeError):
 
 
 class ReferenceTooLargeError(ImageAPIError):
-    """参考图超出模型尺寸限制，必须在发请求前拦下来，不能靠网关报错。"""
+    """兼容保留；参考图超限现在自动等比缩放，不再抛这个异常。"""
 
 
 # 主流生图接口对单边和总像素都有上限，超出会直接 400 或静默裁切。
 # 这里取保守值：单边 4096、总像素 4194304（2048×2048）。
 MAX_REFERENCE_SIDE = 4096
 MAX_REFERENCE_PIXELS = 2048 * 2048
-
-
-def check_reference_size(width: int, height: int, label: str = "参考图") -> None:
-    """校验参考图尺寸，超限时抛出带明确修复建议的异常。
-
-    序列帧图集是本地拼接出来的，很容易超过模型上限（例如 8 帧 × 1024px 宽），
-    这类请求发出去只会浪费一次调用，所以必须在上传前拦住。
-    """
-    pixels = width * height
-    if width <= MAX_REFERENCE_SIDE and height <= MAX_REFERENCE_SIDE and pixels <= MAX_REFERENCE_PIXELS:
-        return
-    raise ReferenceTooLargeError(
-        f"{label}尺寸 {width}×{height}（{pixels} 像素）超出模型限制："
-        f"单边不得超过 {MAX_REFERENCE_SIDE}px，总像素不得超过 {MAX_REFERENCE_PIXELS}。"
-        "序列帧图集是本地拼出来的，帧数或单帧尺寸过大时很容易超限。"
-        "请减少 cols/rows、降低单帧尺寸后重新生成，或直接对单张角色图调用本工具（不要传已拼好的图集）。"
-    )
 
 
 def sniff_image(data: bytes) -> tuple[str, str]:
@@ -64,6 +48,43 @@ def sniff_image(data: bytes) -> tuple[str, str]:
     except Exception:  # noqa: BLE001 - 识别失败时走保守默认值
         return "png", "image/png"
     return _FORMAT_MIME.get(fmt, ("png", "image/png"))
+
+
+def prepare_reference(data: bytes, label: str = "参考图") -> tuple[bytes, tuple[int, int]]:
+    """把参考图处理成模型可接受的尺寸，返回实际上传的字节与尺寸。
+
+    未超限时不改写原图字节；超限时只做等比缩放，不裁剪、不拆分、不抠图、
+    不改变画幅内容。缩放后仍按原格式编码，避免把透明图压成 JPEG 丢 alpha。
+    """
+    with Image.open(io.BytesIO(data)) as img:
+        width, height = img.size
+        pixels = width * height
+        if (
+            width <= MAX_REFERENCE_SIDE
+            and height <= MAX_REFERENCE_SIDE
+            and pixels <= MAX_REFERENCE_PIXELS
+        ):
+            return data, (width, height)
+
+        factor = min(
+            MAX_REFERENCE_SIDE / width,
+            MAX_REFERENCE_SIDE / height,
+            math.sqrt(MAX_REFERENCE_PIXELS / pixels),
+        )
+        size = (max(1, round(width * factor)), max(1, round(height * factor)))
+        ext, _ = sniff_image(data)
+        fmt = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}.get(ext, "PNG")
+        has_alpha = (
+            "A" in img.getbands()
+            or img.mode in ("RGBA", "LA")
+            or "transparency" in img.info
+        )
+        fitted = img.convert("RGBA" if has_alpha else "RGB").resize(size, Image.LANCZOS)
+        if fmt == "JPEG" and fitted.mode == "RGBA":
+            fitted = fitted.convert("RGB")
+        buffer = io.BytesIO()
+        fitted.save(buffer, format=fmt)
+        return buffer.getvalue(), size
 
 
 def _decode_item(item: dict) -> bytes:
@@ -120,6 +141,7 @@ class ImageClient:
             "prompt": prompt,
             "quality": quality or self.settings.quality,
         }
+        # 尺寸只在调用方显式指定时透传；序列帧用自己的固定画布常量。
         if size:
             payload["size"] = size
         if n > 1:
@@ -159,6 +181,7 @@ class ImageClient:
             "prompt": prompt,
             "quality": quality or self.settings.quality,
         }
+        # 与文生图一致：只在调用方显式指定时透传尺寸。
         if size:
             payload["size"] = size
         if n > 1:

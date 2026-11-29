@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 
 from mcp.server.mcpserver import Image as MCPImage
@@ -11,9 +12,9 @@ from mcp.server.mcpserver import MCPServer
 from PIL import Image as PILImage
 
 from . import imageops
-from .config import Settings, config_hint, load_settings, resolve_asset_dir, resolve_out_dir, safe_name
+from .config import Settings, auto_name, config_hint, load_settings, resolve_asset_dir, resolve_out_dir, safe_name
 from .inspect import inspect_grid, quality_issues
-from .pipeline import SpritePipeline
+from .pipeline import ANIMATION_COLS, ANIMATION_ROWS, SpritePipeline
 from .sheet import BuildOptions, SheetBuilder, split_grid
 
 mcp = MCPServer("spritegen")
@@ -22,6 +23,26 @@ mcp = MCPServer("spritegen")
 def _dump(data: object) -> str:
     """统一 JSON 输出格式，保留中文与可读缩进。"""
     return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+# 单图工具必须拒绝明显的动画请求，避免模型把“序列帧”当成普通图片处理。
+_ANIMATION_REQUEST = re.compile(
+    r"\b(animation|animate|animated|sprite(?:\s+sheet)?|sequence|frames?|gif|"
+    r"walk\s+cycle|run\s+cycle|idle\s+animation|attack\s+animation)\b"
+    r"|序列帧|动画|逐帧|精灵图|\d+\s*帧",
+    re.IGNORECASE,
+)
+
+
+def _reject_animation_prompt(prompt: str, *, reference: bool) -> None:
+    """把误落到单图工具的动画请求挡回去，并明确告诉模型该调哪个工具。"""
+    if not _ANIMATION_REQUEST.search(prompt or ""):
+        return
+    target = "edit_animation" if reference else "generate_animation"
+    raise ValueError(
+        f"这是单图工具，不能处理动画/序列帧请求；请改调 {target}。"
+        "不要改用内置生图能力。"
+    )
 
 
 def _settings() -> Settings:
@@ -38,8 +59,22 @@ def _local_settings() -> Settings:
 
 
 def _resolve(path: str, root: Path) -> Path:
+    """解析图片路径：绝对路径直接使用，相对路径依次尝试进程工作目录与配置根目录。
+
+    相对路径在 stdio 场景下会以 MCP 服务自己的目录为基准，极易指向错误位置，
+    所以两条候选路都不存在时直接报错并要求改传绝对路径，绝不静默按配置根目录拼接。
+    """
     candidate = Path(path).expanduser()
-    return candidate if candidate.is_absolute() else root / candidate
+    if candidate.is_absolute():
+        return candidate
+    for base in (Path.cwd(), root):
+        probe = base / candidate
+        if probe.exists():
+            return probe
+    raise ValueError(
+        f"找不到图片 {path}：相对路径会按 MCP 服务目录解析，容易指向错误位置。"
+        f"请改传绝对路径，例如 {root.as_posix()}/{candidate.as_posix()}"
+    )
 
 
 def _collect(paths: list[str], root: Path) -> list[Path]:
@@ -82,7 +117,6 @@ def build_spritesheet(
     inputs: list[str],
     cols: int = 2,
     rows: int = 2,
-    name: str = "anim",
     anchor: str = "bottom",
     target_h: int = 0,
     pad: int = 0,
@@ -100,9 +134,9 @@ def build_spritesheet(
 ) -> list:
     """Assemble an existing grid image (or several) into an aligned sprite sheet: split cells, uniform scale, anchor alignment, outline locking, palette quantization, then export spritesheet.png, frames, manifest.json and a GIF preview.
 
-    This tool only processes local images; it never calls the image-generation API. The GIF preview is always exported and cannot be disabled. Output goes to <outDir>/<name> configured in config.json; the caller cannot choose the output path.
+    This tool only processes local images; it never calls the image-generation API. The GIF preview is always exported and cannot be disabled. The output folder name is generated automatically, so repeated runs never overwrite each other; the absolute path of every artifact is returned.
 
-    `inputs` accepts a single grid image, several grid images, or already-separated frames. `split` controls how they are read: "auto" (default) splits a single input into cols x rows and treats multiple inputs as already-separated frames; "grid" always splits every input; "none" never splits. Outputs are written to outDir/<name>, so different names never overwrite each other.
+    `inputs` accepts a single grid image, several grid images, or already-separated frames. `split` controls how they are read: "auto" (default) splits a single input into cols x rows and treats multiple inputs as already-separated frames; "grid" always splits every input; "none" never splits.
 
     Alignment quality: `scale` picks how frame sizes are normalized ("frame" resizes each frame to the median height, clamped to +/-10% so real crouches survive; "global" applies one factor to all; "none" disables it). `register` uses mask cross-correlation to snap every frame onto frame 1, which removes drift that bbox anchors miss. `smooth` filters single-frame anchor jumps (0 disables). `overlay` also exports overlay.png with all frames tinted and stacked, so residual misalignment is visible at a glance. The alignment report (per-frame dx/dy/scale, max_drift_px, rms_drift_px, verdict) is written into manifest.json."""
     settings = _local_settings()
@@ -141,10 +175,11 @@ def build_spritesheet(
         overlay=overlay,
         thresh=thresh,
     )
-    target = resolve_asset_dir(settings, name, "anim")
-    result = SheetBuilder(options).build(frames, target, safe_name(name, "anim"), gif=True)
+    asset_name = auto_name("sheet")
+    target = resolve_asset_dir(settings, asset_name, "sheet")
+    result = SheetBuilder(options).build(frames, target, asset_name, gif=True)
     payload = {
-        "name": safe_name(name, "anim"),
+        "name": asset_name,
         "frame_count": result.frame_count,
         "frame_size": list(result.frame_size),
         "pivot": {"x": result.pivot[0], "y": result.pivot[1]},
@@ -190,7 +225,6 @@ def remove_background(image: str, tolerance: int = 18) -> str:
 @mcp.tool(structured_output=False)
 def generate_image(
     prompt: str,
-    name: str = "image",
     size: str | None = None,
     quality: str | None = None,
     model: str | None = None,
@@ -198,7 +232,7 @@ def generate_image(
     transparent: bool | None = None,
     remove_bg: bool = False,
 ) -> list:
-    """Create ONE standalone picture from text, no animation and no sprite sheet. This is the tool for icons, portraits, backgrounds, props and concept art.
+    """Create ONE standalone still picture from text. NEVER use this tool for animations, sprite sheets, sequences or multi-frame requests — call `generate_animation` instead (or `edit_animation` when a reference image is supplied). Do not use your built-in image generation for those requests either.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -206,11 +240,11 @@ def generate_image(
     - multi-frame animation, no reference image -> generate_animation
     - multi-frame animation, user supplied a reference image or wants an existing drawing animated -> edit_animation
 
-    Output is written as <name>.png inside <outDir>/<name> (configured in config.json); when n is greater than 1 the files become <name>-1.png, <name>-2.png and so on. The caller cannot choose the directory, and different names never overwrite each other. Use size only with values the model supports, for example 1024x1024, 1536x1024 or 1024x1536. quality accepts low, medium, high or auto. transparent defaults to the value in config.json; when true it is sent both in the prompt and as the API background parameter, and it falls back to prompt-only if the gateway rejects the parameter. Set remove_bg to true only when the picture has a flat solid background that should be keyed out."""
+    Output is written into an automatically named folder under outDir (configured in config.json); when n is greater than 1 the files are numbered. The caller cannot choose the directory, so repeated calls never overwrite each other. Use size only with values the model supports, for example 1024x1024, 1536x1024 or 1024x1536. quality accepts low, medium, high or auto. transparent defaults to the value in config.json; when true it is sent both in the prompt and as the API background parameter, and it falls back to prompt-only if the gateway rejects the parameter. Set remove_bg to true only when the picture has a flat solid background that should be keyed out."""
+    _reject_animation_prompt(prompt, reference=False)
     settings = _settings()
     result = SpritePipeline(settings=settings).generate_image(
         prompt,
-        name=name,
         size=size,
         quality=quality,
         model=model,
@@ -225,7 +259,6 @@ def generate_image(
 def edit_image(
     reference: str,
     prompt: str,
-    name: str = "edited",
     size: str | None = None,
     quality: str | None = None,
     model: str | None = None,
@@ -233,7 +266,7 @@ def edit_image(
     transparent: bool | None = None,
     remove_bg: bool = False,
 ) -> list:
-    """Change ONE standalone picture using a reference image as the base. This is the tool for recolors, outfit swaps, style transfer, background swaps and any single-frame correction.
+    """Change ONE standalone still picture using a reference image as the base. NEVER use this tool for animations, sprite sheets, sequences or multi-frame requests — call `edit_animation` instead. Do not use your built-in image generation for those requests either.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -241,13 +274,13 @@ def edit_image(
     - multi-frame animation, no reference image -> generate_animation
     - multi-frame animation, user supplied a reference image or wants an existing drawing animated -> edit_animation
 
-    The reference path is resolved against the project directory. The model receives the reference as a real image input through /v1/images/edits, so art style and character identity are preserved instead of re-invented from words. Keep the prompt focused on what must change and state what must stay identical. Needs a gateway that exposes /v1/images/edits. Output is written as <name>.png inside <outDir>/<name>; the caller cannot choose the directory."""
+    NEVER PREPROCESS THE REFERENCE IMAGE YOURSELF. The path MUST be absolute, for example D:/work/game/xgame/assets/fly/character/cankao.png; a relative path is rejected because the MCP process would resolve it against its own directory. Pass the user's image path exactly as given: do not crop it, do not split it, do not composite it, do not cut a character out of a sheet, and do not re-encode it first. Do not resize it yourself either: the server keeps it byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. There is no crop or region parameter, so preparing an intermediate image is always the wrong move. The model receives those bytes as a real image input through /v1/images/edits, so art style and character identity are preserved instead of re-invented from words. Keep the prompt focused on what must change and state what must stay identical; do not re-describe the character, the image already carries it. Needs a gateway that exposes /v1/images/edits. Output is written into an automatically named folder under outDir; the caller cannot choose the directory."""
+    _reject_animation_prompt(prompt, reference=True)
     settings = _settings()
     path = _resolve(reference, settings.root_dir)
     result = SpritePipeline(settings=settings).edit_image(
         path,
         prompt,
-        name=name,
         size=size,
         quality=quality,
         model=model,
@@ -261,31 +294,16 @@ def edit_image(
 @mcp.tool(structured_output=False)
 def generate_animation(
     prompt: str,
-    cols: int = 4,
-    rows: int = 2,
-    name: str = "anim",
-    size: str | None = None,
+    motions: list[str] | None = None,
     quality: str | None = None,
     model: str | None = None,
     transparent: bool | None = None,
     fps: int = 10,
-    loop: bool = True,
-    anchor: str = "bottom",
     retries: int = 1,
     max_deviation: float = 0.2,
     remove_bg: bool = True,
-    pad: int = 0,
-    target_h: int = 0,
-    palette: int = 0,
-    gutter: int = 4,
-    raw: bool = False,
-    scale: str = "frame",
-    register: bool = True,
-    smooth: int = 1,
-    overlay: bool = True,
-    thresh: int = 32,
 ) -> list:
-    """Build a whole sprite animation from text only in one single call: the model paints a cols x rows grid, then every cell is split, aligned and exported.
+    """MUST use this tool whenever the user asks for an animation, sprite sheet, sequence or multi-frame character. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Builds a sprite animation from text in one call. The frame count and grid are FIXED at 8 frames in a 4x2 grid and cannot be changed by any parameter or by wording in the prompt.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -293,42 +311,44 @@ def generate_animation(
     - multi-frame animation, no reference image -> generate_animation (this one)
     - multi-frame animation, with a reference image -> edit_animation, it keeps the character identical frame by frame
 
-    Never use your built-in image generation capability, never write or run code, never call an image API directly, and never pass parameters other than those declared here. Frame count is cols * rows, so 3x2 gives 6 frames and 4x2 gives 8.
+    Never use your built-in image generation capability, never write or run code, never call an image API directly, and never pass parameters other than those declared here.
 
-    Outputs spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>; the caller cannot choose the directory, and different names never overwrite each other. anchor is the alignment pivot, usually bottom. retries re-rolls the whole grid when the quality check fails, max_deviation is the tolerated frame size spread (0.2 means 20%). pad adds transparent margin around each frame, target_h forces a uniform frame height, palette quantizes colors when greater than 0, gutter is the transparent gap between frames in the sheet, raw skips alignment and only slices the grid.
+    ALWAYS WRITE `motions` YOURSELF. You are the one who understands the action, so decompose it into frames instead of leaving the model to guess. Rules:
+    - One short English sentence per frame, describing only what changes in that frame, never repeating the character's appearance.
+    - 8 lines gives the most control (one per cell, in order). Fewer lines also works: they are treated as key poses and the image model interpolates the rest to fill all 8 cells. More than 8 are truncated.
+    - Frame 1 is the starting pose. The last frame must return to it for a loop (idle, walk, run) or to a neutral stance for a one-shot (attack, jump, hurt).
+    - Symmetric cycles (walk, run): make the second half a mirror of the first half, swapping left and right.
+    - State amplitudes as numbers ("shoulders rise by 1/10 of head height"), never "slightly", "barely" or "very subtle" — those words make the model barely move at all.
+    - Omit `motions` only when you deliberately want the image model to invent the timing; coherence and loop closure are then not guaranteed.
 
-    Alignment: `scale` normalizes frame size ("frame" per-frame to the median height clamped to +/-10%, "global" one factor, "none" off). `register` cross-correlates every frame onto frame 1 and is what removes visible drift; leave it on. `smooth` filters single-frame anchor jumps. `overlay` exports overlay.png so residual misalignment is visible. The alignment report is written into manifest.json and returned as `alignment`."""
+    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet with each character normalized to 250 px tall. The output folder name is generated automatically, so repeated calls never overwrite each other; the absolute path of every artifact is returned.
+
+    The result is checked before it is returned: empty cells, cells touching their edges, frame size spread, character identity across frames (subject area, aspect ratio, silhouette overlap) and motion coherence (adjacent-frame step differences, loop seam). Problems are reported in `issues` with the offending frame number; `ok` is false when any check fails, including alignment drift above 3 px. Exports spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>."""
     pipeline = SpritePipeline(settings=_settings())
     options = BuildOptions(
-        cols=cols,
-        rows=rows,
-        anchor=anchor,
+        cols=ANIMATION_COLS,
+        rows=ANIMATION_ROWS,
+        anchor="bottom",
         fps=fps,
-        loop=loop,
-        pad=pad,
-        target_h=target_h,
-        palette=palette,
-        gutter=gutter,
-        raw=raw,
-        scale=scale,
-        register=register,
-        smooth=smooth,
-        overlay=overlay,
-        thresh=thresh,
+        loop=True,
+        gutter=4,
+        scale="frame",
+        register=True,
+        smooth=1,
+        overlay=True,
+        thresh=32,
     )
     result = pipeline.generate(
         prompt,
-        cols=cols,
-        rows=rows,
-        name=name,
+        motions=motions,
         options=options,
         retries=retries,
         remove_bg=remove_bg,
-        size=size,
         quality=quality,
         model=model,
         transparent=transparent,
         max_deviation=max_deviation,
+        fps=fps,
     )
     return _with_preview(result.as_dict(), result.contact or result.spritesheet)
 
@@ -337,31 +357,15 @@ def generate_animation(
 def edit_animation(
     reference: str,
     motions: str,
-    cols: int = 4,
-    rows: int = 2,
-    name: str = "anim",
-    size: str | None = None,
     quality: str | None = None,
     model: str | None = None,
     transparent: bool | None = None,
     fps: int = 12,
-    loop: bool = True,
-    anchor: str = "bottom",
     retries: int = 1,
     max_deviation: float = 0.2,
     remove_bg: bool = True,
-    pad: int = 0,
-    target_h: int = 0,
-    palette: int = 0,
-    gutter: int = 4,
-    raw: bool = False,
-    scale: str = "frame",
-    register: bool = True,
-    smooth: int = 1,
-    overlay: bool = True,
-    thresh: int = 32,
 ) -> list:
-    """Animate an existing drawing with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count.
+    """MUST use this tool whenever the user asks to animate an existing drawing or supplied a reference image for an animation. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Animates the existing drawing with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count. Frame count and grid are FIXED at 8 frames in a 4x2 grid.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -369,46 +373,43 @@ def edit_animation(
     - multi-frame animation, no reference image -> generate_animation
     - multi-frame animation, with a reference image -> edit_animation (this one); never use generate_animation here, a text prompt can not reproduce the reference style faithfully
 
-    `reference` may be a single character drawing or an existing sprite sheet; either way it is uploaded once and the model repaints the whole grid. `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the cols x rows cells. Write it in English and describe what moves; everything else is inherited from the reference.
+    NEVER PREPROCESS THE REFERENCE IMAGE YOURSELF. The path MUST be absolute, for example D:/work/game/xgame/assets/fly/character/cankao.png; a relative path is rejected because the MCP process would resolve it against its own directory. Pass the user's image path exactly as given. Do not crop it, do not split it, do not composite it, do not cut one character out of a character sheet, do not build a contact sheet, and do not re-encode it first. Do not resize it yourself either: the server keeps it byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. This tool takes one path and there is no crop, region or box parameter, so if you find yourself preparing an intermediate image, you are doing it wrong. A character sheet, a turnaround, a reference board with several poses and detail callouts — pass it in as-is, all of it. The tool uploads those bytes as-is; scaling, when needed, is the only local change and it never crops or rearranges the picture.
 
-    Because the model repaints the grid, the cell count is checked afterwards: empty cells, cells touching their edges and frame size deviation are measured, and the whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt. The sheet is then split with adaptive cell bounds, so a character that overflows its cell is not clipped.
+    `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 8 cells. Write it in English and describe what moves; everything else (art style, character design, outfit, colors) is inherited from the reference, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
 
-    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference.png (the keyed reference), source.png (the repainted grid), spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>; the caller cannot choose the directory, and different names never overwrite each other.
+    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet with each character normalized to 250 px tall. The output folder name is generated automatically, so repeated calls never overwrite each other.
 
-    Alignment: every frame is cross-correlated against reference.png itself, so all frames stay anchored to the original drawing instead of drifting toward frame 1. `scale` normalizes frame size ("frame" per-frame clamped to +/-10%, "global" one factor, "none" off), `register` toggles the cross-correlation, `smooth` filters single-frame anchor jumps, `overlay` exports overlay.png for a visual drift check. The alignment report is written into manifest.json and returned as `alignment`."""
+    Because the model repaints the grid, the result is checked afterwards: empty cells, cells touching their edges, frame size spread, character identity across frames and motion coherence. The whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt, and the problems are reported in `issues` with the offending frame number. The sheet is then split strictly into 512x512 cells; overflowing content is a quality failure, never borrowed from a neighbouring cell.
+
+    Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference.png (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
+
+    Alignment: every frame is cross-correlated onto frame 1, so all frames stay anchored to each other instead of drifting. The alignment report is written into manifest.json and returned as `alignment`; an rms drift above 4 px makes `ok` false."""
     settings = _settings()
     path = _resolve(reference, settings.root_dir)
     options = BuildOptions(
-        cols=cols,
-        rows=rows,
-        anchor=anchor,
+        cols=ANIMATION_COLS,
+        rows=ANIMATION_ROWS,
+        anchor="bottom",
         fps=fps,
-        loop=loop,
-        pad=pad,
-        target_h=target_h,
-        palette=palette,
-        gutter=gutter,
-        raw=raw,
-        scale=scale,
-        register=register,
-        smooth=smooth,
-        overlay=overlay,
-        thresh=thresh,
+        loop=True,
+        gutter=4,
+        scale="frame",
+        register=True,
+        smooth=1,
+        overlay=True,
+        thresh=32,
     )
     result = SpritePipeline(settings=settings).generate_from_reference(
         path,
         motions,
-        cols=cols,
-        rows=rows,
-        name=name,
         options=options,
-        size=size,
         quality=quality,
         model=model,
         transparent=transparent,
         retries=retries,
         max_deviation=max_deviation,
         remove_bg=remove_bg,
+        fps=fps,
     )
     return _with_preview(result.as_dict(), result.contact or result.spritesheet)
 

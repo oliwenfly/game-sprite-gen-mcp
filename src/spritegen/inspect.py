@@ -153,4 +153,7 @@ def quality_issues(report: GridReport, max_deviation: float = 0.2) -> list[str]:
         issues.append(f"帧宽差异 {report.width_deviation:.0%} 超过 {max_deviation:.0%}")
     if report.height_deviation > max_deviation:
         issues.append(f"帧高差异 {report.height_deviation:.0%} 超过 {max_deviation:.0%}")
+    touched = sum(1 for cell in report.cells if cell.touches_edge)
+    if touched:
+        issues.append(f"有 {touched} 格内容贴边，角色可能被切掉或跨到相邻格")
     return issues

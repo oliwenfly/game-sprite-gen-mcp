@@ -2,16 +2,49 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image
 
 from . import imageops
-from .api import ImageAPIError, ImageClient, check_reference_size, load_image
-from .config import Settings, load_settings, resolve_asset_dir, safe_name
+from .api import ImageAPIError, ImageClient, load_image, prepare_reference
+from .coherence import CoherenceReport, inspect_coherence
+from .config import Settings, auto_name, load_settings, resolve_asset_dir
 from .inspect import GridReport, inspect_grid, quality_issues
 from .sheet import BuildOptions, BuildResult, SheetBuilder, split_grid
+
+# 序列帧的帧数与网格是硬常量：8 帧、4 列 × 2 行。
+# 这个数值来自实测——8 帧是模型一次画完整张网格还能保持角色一致的上限，
+# 再往上（12/16 帧）空帧、跨格、每格换脸的概率会陡增。
+# 调用方无论怎么在提示词里写帧数，都会被下面的规格段覆盖。
+ANIMATION_FRAMES = 8
+ANIMATION_COLS = 4
+ANIMATION_ROWS = 2
+
+# 生成画布同样写死：4×2 网格每格 512×512，角色在单格里足够大，
+# 交付缩到 250px 仍是降采样。这个值不进配置文件，调用方也改不了。
+ANIMATION_CANVAS = (2048, 1024)
+ANIMATION_CANVAS_SIZE = "2048x1024"
+
+
+def require_animation_canvas(image: Image.Image) -> None:
+    """画布不是固定 2048×1024 就直接失败，绝不拉伸或重切错误画布。"""
+    if image.size != ANIMATION_CANVAS:
+        raise ImageAPIError(
+            f"生成画布是 {image.width}×{image.height}，序列帧固定要求 "
+            f"{ANIMATION_CANVAS[0]}×{ANIMATION_CANVAS[1]}（4×2 每格 512×512）。"
+            "本地不会拉伸或重切错误画布，请重试。"
+        )
+
+# 交付时角色的标准身高（像素）。手机上一个角色 250px 足够清晰，
+# PC 端放大到 375px 仍然锐利；再高只是浪费显存，再低会糊掉细节。
+ANIMATION_CHAR_HEIGHT = 250
+
+# 对齐残差门槛（rms，像素）。合格样本实测约 1.7，画歪的样本 6.4 以上。
+# 用 rms 而不是 max：max 只反映最差一帧，而抬脚、跳跃这类姿势本就该偏离地面线。
+ALIGNMENT_RMS_LIMIT = 4.0
 
 # 网格模板里的背景描述：要透明通道就直接要 alpha，否则要纯色便于本地抠图。
 BACKDROP_SOLID = "flat uniform single-color background"
@@ -20,19 +53,38 @@ BACKDROP_TRANSPARENT = (
     "no frame and clean edges without white halo"
 )
 
+# 每次都追加的网格规格。放在用户描述之后，并且显式覆盖用户提到的帧数，
+# 否则用户写"做 12 帧"就会把固定 8 帧的规则顶掉。
 PROMPT_TEMPLATE = (
-    # 把网格结构、每格完整性与一致性一次性写清，背景部分按 transparent 切换，减少模型自由发挥。
-    "Sprite sheet with exactly {frames} frames of the same character, "
-    "arranged in a grid of {cols} columns and {rows} rows, equal cell size, "
-    "full body visible in every cell, identical scale and identical style in every cell, "
+    "Sprite sheet of {frames} animation frames of ONE AND THE SAME character, "
+    "laid out as a rigid grid of {cols} columns and {rows} rows of equal cells. "
+    "Ignore any frame count or grid layout mentioned earlier in this description: "
+    "this sheet has exactly {frames} frames in exactly {cols} columns and {rows} rows. "
+    "Each cell contains exactly one complete small copy of the character, "
+    "drawn at the same small size in every cell, feet resting on the same horizontal ground line, "
+    "centered in its own cell, with a clear empty margin around it so no cell ever touches its neighbor. "
+    "Never draw a single large character spanning several cells, "
+    "never crop a character at a cell edge, never merge two cells, never leave a cell empty. "
+    "Full body visible in every cell, identical scale and identical art style in every cell, "
+    "the same face, outfit, proportions and colors in every cell, "
     "{backdrop}, no text, no watermark, no grid lines, "
     "no shadow between cells."
 )
 
 # 首次生成不合格时追加的强化提示，重点约束空格、居中和大小一致。
 RETRY_HINT = (
-    " This time pay special attention to: exactly one complete character centered in each cell, "
-    "no empty cells, and the same character size in every cell."
+    " This time pay special attention to: the grid must be strictly {cols} columns by {rows} rows, "
+    "exactly one complete character centered in each cell, no empty cells, no merged cells, "
+    "and the same character size in every cell."
+)
+
+# 调用方给了逐帧描述时，用这段把它们编号后注入。
+MOTIONS_EXACT = "Draw exactly these {count} frames, one per cell, in this order:"
+# 帧数不足 8 时明确要求模型自己补间，否则它可能只画几格、剩下留空。
+MOTIONS_EXPAND = (
+    "These are the key poses of ONE continuous action, in order. "
+    "Expand them into exactly {frames} frames filling all {frames} cells of the grid, "
+    "interpolating the missing in-between poses yourself:"
 )
 
 # 逐帧编辑时的背景要求：参考图里可能带场景，必须替换成可抠的纯白。
@@ -51,6 +103,9 @@ SHEET_EDIT_TEMPLATE = (
     "same character design, same face and expression details, same clothing, accessories and colors, "
     "same proportions, same lighting, same camera angle and framing. "
     "Keep the same character size and the same ground line in every cell so the frames line up. "
+    "Every cell must hold exactly one complete small copy of the character with a clear empty margin "
+    "around it; never draw one large character spanning several cells and never crop a character "
+    "at a cell boundary. "
     "Replace the background with {backdrop}. "
     "No text, no watermark, no border, no grid lines, no shadow between cells."
 )
@@ -76,16 +131,19 @@ class AnimationResult:
     frame_size: tuple[int, int]
     pivot: tuple[int, int]
     report: dict
+    name: str = ""
     issues: list[str] = field(default_factory=list)
     contact: Path | None = None
     gif: Path | None = None
     overlay: Path | None = None
     metrics: dict = field(default_factory=dict)
     alignment: dict = field(default_factory=dict)
+    coherence: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
             "ok": not self.issues,
+            "name": self.name,
             "model": self.model,
             "attempts": self.attempts,
             "frame_count": self.frame_count,
@@ -100,6 +158,7 @@ class AnimationResult:
             "issues": self.issues,
             "metrics": self.metrics,
             "alignment": self.alignment,
+            "coherence": self.coherence,
             "report": self.report,
         }
 
@@ -141,17 +200,20 @@ class ReferenceAnimationResult:
     frame_size: tuple[int, int]
     pivot: tuple[int, int]
     report: dict
+    name: str = ""
     issues: list[str] = field(default_factory=list)
     contact: Path | None = None
     gif: Path | None = None
     overlay: Path | None = None
     metrics: dict = field(default_factory=dict)
     alignment: dict = field(default_factory=dict)
+    coherence: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
             "ok": not self.issues,
             "mode": "reference",
+            "name": self.name,
             "model": self.model,
             "attempts": self.attempts,
             "reference": str(self.reference),
@@ -167,6 +229,7 @@ class ReferenceAnimationResult:
             "issues": self.issues,
             "metrics": self.metrics,
             "alignment": self.alignment,
+            "coherence": self.coherence,
             "report": self.report,
         }
 
@@ -202,8 +265,18 @@ class SpritePipeline:
             return method(*args, **kwargs)
 
     @staticmethod
-    def compose_prompt(prompt: str, cols: int, rows: int, transparent: bool = False) -> str:
-        """在用户提示词后补上网格、一致性与背景约束，transparent 为真时改为要求直出透明通道。"""
+    def compose_prompt(
+        prompt: str,
+        cols: int = ANIMATION_COLS,
+        rows: int = ANIMATION_ROWS,
+        transparent: bool = False,
+        motions: list[str] | None = None,
+    ) -> str:
+        """在用户提示词后补上网格、一致性与背景约束。
+
+        motions 非空时按编号注入逐帧描述：正好 8 行就当逐格脚本，
+        不足 8 行则声明为关键帧并要求模型自行补间。两者都不改网格。
+        """
         suffix = PROMPT_TEMPLATE.format(
             frames=cols * rows,
             cols=cols,
@@ -211,70 +284,114 @@ class SpritePipeline:
             backdrop=BACKDROP_TRANSPARENT if transparent else BACKDROP_SOLID,
         )
         head = prompt.strip().rstrip(".")
-        return f"{head}. {suffix}" if head else suffix
+        parts = [f"{head}. {suffix}" if head else suffix]
+        block = SpritePipeline.compose_motions(motions, cols * rows)
+        if block:
+            parts.append(block)
+        return " ".join(parts)
+
+    @staticmethod
+    def compose_motions(motions: list[str] | None, frames: int = ANIMATION_FRAMES) -> str:
+        """把逐帧描述拼成提示词片段；没有描述时返回空串，让模型自由发挥。"""
+        if not motions:
+            return ""
+        # 清掉空行，并剥掉调用方可能自己加的 "frame 1:" 前缀，避免重复编号。
+        items = []
+        for raw in motions:
+            text = str(raw).strip().rstrip(".")
+            if not text:
+                continue
+            text = re.sub(r"^(?:frame|cell)\s*\d+\s*[:.\-]\s*", "", text, flags=re.IGNORECASE)
+            items.append(text)
+        if not items:
+            return ""
+        # 网格固定 8 格，多写的行截断掉，否则模型会试图塞进更多帧。
+        items = items[:frames]
+        if len(items) == frames:
+            intro = MOTIONS_EXACT.format(count=frames)
+        else:
+            intro = MOTIONS_EXPAND.format(frames=frames)
+        lines = [f"frame {index + 1}: {text}" for index, text in enumerate(items)]
+        return intro + " " + " ".join(lines)
 
     def generate(
         self,
         prompt: str,
         *,
-        cols: int = 4,
-        rows: int = 2,
-        name: str = "anim",
+        motions: list[str] | None = None,
         options: BuildOptions | None = None,
         retries: int = 1,
         remove_bg: bool = True,
-        size: str | None = None,
         quality: str | None = None,
         model: str | None = None,
         transparent: bool | None = None,
         max_deviation: float = 0.2,
+        fps: int = 10,
     ) -> AnimationResult:
-        """生成一张网格图，质检不合格时重试，最后输出图集产物。"""
+        """生成固定 8 帧（4×2）的序列帧，质检不合格时重试。
+
+        帧数、网格、生成画布、交付身高都是常量，调用方无法通过参数或提示词改掉。
+        motions 只是可选的关键帧提词：给了就按编号注入，不给就让模型自由发挥。
+        产物目录名自动随机生成，调用方不能指定，也就不会覆盖已有产物。
+        """
         self.settings.require_key()
+        cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
+        # 固定交付身高：这是"角色在游戏里多大"的唯一决定项，必须真正生效。
+        if opts.target_h <= 0:
+            opts.target_h = ANIMATION_CHAR_HEIGHT
+        if opts.fps == 10 and fps != 10:
+            opts.fps = fps
         use_alpha = self.settings.transparent if transparent is None else transparent
 
-        # 产物目录只取配置里的 outDir 加 name 子目录，调用方不能改根目录，
-        # 同时不同作品不会互相覆盖。
-        target = resolve_asset_dir(self.settings, name, "anim")
+        asset_name = auto_name("anim")
+        target = resolve_asset_dir(self.settings, asset_name, "anim")
         target.mkdir(parents=True, exist_ok=True)
 
-        best: tuple[Image.Image, GridReport, list[str], str] | None = None
+        best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
         attempts = 0
         for attempt in range(max(0, retries) + 1):
             attempts = attempt + 1
-            text = self.compose_prompt(prompt, cols, rows, use_alpha)
-            # 重试时追加更明确的约束，引导模型修正空格与尺寸不一致问题。
+            text = self.compose_prompt(prompt, cols, rows, use_alpha, motions)
+            # 重试时追加更明确的约束，引导模型修正空格、跨格与尺寸不一致。
             if attempt > 0:
-                text += RETRY_HINT
+                text += RETRY_HINT.format(cols=cols, rows=rows)
             blobs, used_model = self._call_with_alpha(
                 self.client.generate,
                 text,
                 use_alpha=use_alpha,
-                size=size,
+                size=ANIMATION_CANVAS_SIZE,
                 quality=quality,
                 model=model,
                 n=1,
             )
             base = load_image(blobs[0])
+            require_animation_canvas(base)
             image = imageops.remove_solid_background(base) if remove_bg else base
             report = inspect_grid(image, cols, rows, thresh=opts.thresh)
             issues = quality_issues(report, max_deviation)
+            # 结构过关才值得跑一致性检查：空帧、满格这些问题会让后续统计失真。
+            coherence: CoherenceReport | None = None
+            if not issues:
+                coherence = self._check_frames(image, cols, rows, opts.thresh, opts.loop)
+                issues = list(coherence.issues)
             # 记录问题数最少的一版，即使最终都不合格也输出其中最好的结果。
             if best is None or len(issues) < len(best[2]):
-                best = (image, report, issues, used_model)
+                best = (image, report, issues, used_model, coherence)
             if not issues:
                 break
 
         assert best is not None
-        image, report, issues, used_model = best
+        image, report, issues, used_model, coherence = best
         # 保留去背后的原始网格图，方便后续追溯或重新构建。
         source = target / "source.png"
         image.save(source)
 
         frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
-        built: BuildResult = SheetBuilder(opts).build(frames, target, name, gif=True)
+        built: BuildResult = SheetBuilder(opts).build(frames, target, asset_name, gif=True)
+        # 对齐残差是交付质量的硬指标：抖动超过 3px 的图集不该被当成成功。
+        issues = list(issues) + self._alignment_issues(built.alignment)
 
         return AnimationResult(
             model=used_model,
@@ -286,13 +403,51 @@ class SpritePipeline:
             frame_size=built.frame_size,
             pivot=built.pivot,
             report=report.as_dict(),
+            name=asset_name,
             issues=issues,
             contact=built.contact,
             gif=built.gif,
             overlay=built.overlay,
             metrics=built.metrics,
             alignment=built.alignment,
+            coherence=coherence.as_dict() if coherence else {},
         )
+
+    @staticmethod
+    def _check_frames(
+        image: Image.Image,
+        cols: int,
+        rows: int,
+        thresh: int,
+        loop: bool,
+    ) -> CoherenceReport:
+        """拆帧后跑一致性/连贯性检查。
+
+        这里必须先拆帧再检查：一致性看的是"每格是不是同一个角色"，
+        在整张网格上直接量会被格子间距干扰。
+        """
+        frames, _ = split_grid(image, cols, rows, thresh=thresh)
+        return inspect_coherence(frames, thresh=thresh, loop=loop)
+
+    @staticmethod
+    def _alignment_issues(alignment: dict) -> list[str]:
+        """把对齐残差转成问题列表。
+
+        用 rms 而不是 max 做门槛：max 只反映最差的一帧，而那一帧常常是
+        抬脚、跳跃这类本来就该偏离地面线的姿势，单看它会误伤合格结果。
+        实测合格样本 rms 约 1.7，画歪的样本 6.4 以上，区分度足够。
+        """
+        rms = alignment.get("rms_drift_px")
+        worst = alignment.get("max_drift_px")
+        if not isinstance(rms, (int, float)) or rms <= ALIGNMENT_RMS_LIMIT:
+            return []
+        detail = f"rms {rms:.1f}px"
+        if isinstance(worst, (int, float)):
+            detail += f"、最差 {worst:.1f}px"
+        return [
+            f"对齐后仍有明显帧间偏移（{detail}），播放时角色会抖动；"
+            "通常是模型把某一帧画歪了（比例变了或被裁切），需要重跑"
+        ]
 
     @staticmethod
     def content_bbox(image: Image.Image, thresh: int = 10) -> tuple[int, int, int, int] | None:
@@ -305,42 +460,42 @@ class SpritePipeline:
         reference: str | Path,
         motions: list[str] | str,
         *,
-        cols: int = 4,
-        rows: int = 2,
-        name: str = "anim",
         options: BuildOptions | None = None,
-        size: str | None = None,
         quality: str | None = None,
         model: str | None = None,
         transparent: bool | None = None,
         retries: int = 1,
         max_deviation: float = 0.2,
         remove_bg: bool = True,
+        fps: int = 12,
     ) -> ReferenceAnimationResult:
         """以参考图为底整张重绘：只调用一次接口，让模型把整张网格画出来。
 
-        参考图既可以是单张角色图（由本方法先拼成网格再交给模型），
-        也可以已经是序列帧图集；无论哪种都只发一次 /v1/images/edits，
-        成本与帧数无关。
+        参考图既可以是单张角色图，也可以已经是序列帧图集；无论哪种都只发一次
+        /v1/images/edits，成本与帧数无关。帧数、网格与画布同样是固定 8 帧 4×2、
+        2048×1024，产物目录名自动随机生成。
         """
         self.settings.require_key()
         source = Path(reference).expanduser().resolve()
         if not source.is_file():
             raise FileNotFoundError(f"参考图不存在：{source}")
+        cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
-        target = resolve_asset_dir(self.settings, name, "anim")
+        if opts.target_h <= 0:
+            opts.target_h = ANIMATION_CHAR_HEIGHT
+        if opts.fps == 10 and fps != 10:
+            opts.fps = fps
+        asset_name = auto_name("anim")
+        target = resolve_asset_dir(self.settings, asset_name, "anim")
         target.mkdir(parents=True, exist_ok=True)
 
-        # 参考图先去掉背景再当底图，否则模型会把原背景一起带进每一帧。
-        ref_image = Image.open(source).convert("RGBA")
-        # 序列帧图集是本地拼出来的，很容易超过模型尺寸上限，必须在发请求前拦住。
-        check_reference_size(ref_image.width, ref_image.height, f"参考图 {source.name} ")
-        if remove_bg:
-            ref_image = imageops.remove_solid_background(ref_image)
+        # 参考图只在超限时等比缩放；不裁剪、不拆分、不去背、不合成。
+        # 未超限则原样上传，确保用户给的图就是模型看到的图。
+        ref_blob, _ = prepare_reference(source.read_bytes(), f"参考图 {source.name} ")
+        # 存一份实际上传的字节供追溯；未缩放时与用户给的字节完全一致。
         ref_path = target / "reference.png"
-        ref_image.save(ref_path)
-        ref_blob = ref_path.read_bytes()
+        ref_path.write_bytes(ref_blob)
 
         use_alpha = self.settings.transparent if transparent is None else transparent
         backdrop = BACKDROP_TRANSPARENT if use_alpha else WHITE_BACKDROP
@@ -348,7 +503,7 @@ class SpritePipeline:
         motion_text = self._motion_text(motions)
         prompt_body = self.compose_sheet_edit(motion_text, cols, rows, backdrop)
 
-        best: tuple[Image.Image, GridReport, list[str], str] | None = None
+        best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
         attempts = 0
         for attempt in range(max(0, retries) + 1):
             attempts = attempt + 1
@@ -358,31 +513,34 @@ class SpritePipeline:
                 text,
                 ref_blob,
                 use_alpha=use_alpha,
-                size=size,
+                size=ANIMATION_CANVAS_SIZE,
                 quality=quality,
                 model=model,
             )
             base = load_image(blobs[0])
+            require_animation_canvas(base)
             image = imageops.remove_solid_background(base) if remove_bg else base
             report = inspect_grid(image, cols, rows, thresh=opts.thresh)
             issues = quality_issues(report, max_deviation)
+            coherence: CoherenceReport | None = None
+            if not issues:
+                coherence = self._check_frames(image, cols, rows, opts.thresh, opts.loop)
+                issues = list(coherence.issues)
             # 记录问题数最少的一版，即使都不合格也输出其中最好的结果。
             if best is None or len(issues) < len(best[2]):
-                best = (image, report, issues, used_model)
+                best = (image, report, issues, used_model, coherence)
             if not issues:
                 break
 
         assert best is not None
-        image, report, issues, used_model = best
+        image, report, issues, used_model, coherence = best
         # 保留整张网格原图，方便追溯或重新切帧。
         source_path = target / "source.png"
         image.save(source_path)
 
         frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
-        # 把参考图作为对齐基准：所有帧都贴着同一张底图，而不是相对第 1 帧漂移。
-        if opts.reference_frame is None:
-            opts.reference_frame = ref_image
-        built: BuildResult = SheetBuilder(opts).build(frames, target, name, gif=True)
+        built: BuildResult = SheetBuilder(opts).build(frames, target, asset_name, gif=True)
+        issues = list(issues) + self._alignment_issues(built.alignment)
         return ReferenceAnimationResult(
             model=used_model,
             attempts=attempts,
@@ -393,6 +551,7 @@ class SpritePipeline:
             frame_count=built.frame_count,
             frame_size=built.frame_size,
             pivot=built.pivot,
+            name=asset_name,
             issues=issues,
             report=report.as_dict(),
             contact=built.contact,
@@ -400,6 +559,7 @@ class SpritePipeline:
             overlay=built.overlay,
             metrics=built.metrics,
             alignment=built.alignment,
+            coherence=coherence.as_dict() if coherence else {},
         )
 
     @staticmethod
@@ -445,7 +605,6 @@ class SpritePipeline:
         self,
         prompt: str,
         *,
-        name: str = "image",
         size: str | None = None,
         quality: str | None = None,
         model: str | None = None,
@@ -461,7 +620,8 @@ class SpritePipeline:
         use_alpha = self.settings.transparent if transparent is None else transparent
         if use_alpha:
             text = f"{text.rstrip('.')}. {BACKDROP_TRANSPARENT}."
-        target = resolve_asset_dir(self.settings, name, "image")
+        asset_name = auto_name("image")
+        target = resolve_asset_dir(self.settings, asset_name, "image")
         target.mkdir(parents=True, exist_ok=True)
         blobs, used_model = self._call_with_alpha(
             self.client.generate,
@@ -472,7 +632,7 @@ class SpritePipeline:
             model=model,
             n=max(1, min(n, 4)),
         )
-        paths = self._save_images(blobs, target, safe_name(name, "image"), remove_bg)
+        paths = self._save_images(blobs, target, asset_name, remove_bg)
         return SingleImageResult(
             model=used_model,
             mode="text_to_image",
@@ -487,7 +647,6 @@ class SpritePipeline:
         reference: str | Path,
         prompt: str,
         *,
-        name: str = "edited",
         size: str | None = None,
         quality: str | None = None,
         model: str | None = None,
@@ -503,25 +662,25 @@ class SpritePipeline:
         source = Path(reference).expanduser().resolve()
         if not source.is_file():
             raise FileNotFoundError(f"参考图不存在：{source}")
-        # 与序列帧共用同一套尺寸校验，超限直接报错而不是白花一次调用。
-        with Image.open(source) as probe:
-            check_reference_size(probe.width, probe.height, f"参考图 {source.name} ")
+        # 与序列帧共用同一套缩放规则：未超限原样上传，超限只等比缩放。
+        ref_blob, _ = prepare_reference(source.read_bytes(), f"参考图 {source.name} ")
         use_alpha = self.settings.transparent if transparent is None else transparent
         if use_alpha:
             text = f"{text.rstrip('.')}. {BACKDROP_TRANSPARENT}."
-        target = resolve_asset_dir(self.settings, name, "edited")
+        asset_name = auto_name("edited")
+        target = resolve_asset_dir(self.settings, asset_name, "edited")
         target.mkdir(parents=True, exist_ok=True)
         blobs, used_model = self._call_with_alpha(
             self.client.edit,
             text,
-            source.read_bytes(),
+            ref_blob,
             use_alpha=use_alpha,
             size=size,
             quality=quality,
             model=model,
             n=max(1, min(n, 4)),
         )
-        paths = self._save_images(blobs, target, safe_name(name, "edited"), remove_bg)
+        paths = self._save_images(blobs, target, asset_name, remove_bg)
         return SingleImageResult(
             model=used_model,
             mode="edit_image",

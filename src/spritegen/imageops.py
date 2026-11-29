@@ -9,11 +9,28 @@ MARKER = (255, 0, 255)
 
 
 def has_alpha(img: Image.Image) -> bool:
-    """判断图片是否真的带有透明像素。"""
+    """判断图片是否真的有可用的透明区域。"""
     if img.mode not in ("RGBA", "LA"):
         return False
     low, _ = img.getchannel("A").getextrema()
     return low < 255
+
+
+# 透明像素占比达到这个比例，才认为模型真的直出了透明背景。
+# 生图模型常在四角残留极少量 alpha（实测有 0.03% 就触发），
+# 若只按"有没有 alpha < 255"判断，会误以为背景已透明而跳过整个去背流程，
+# 结果是整张网格保留背景色，每格都铺满。
+MIN_TRANSPARENT_RATIO = 0.05
+
+
+def alpha_coverage(img: Image.Image, thresh: int = 250) -> float:
+    """返回 alpha 低于 thresh 的像素占比。"""
+    rgba = img.convert("RGBA")
+    total = rgba.width * rgba.height
+    if not total:
+        return 0.0
+    hist = rgba.getchannel("A").histogram()
+    return sum(hist[:thresh]) / total
 
 
 def remove_solid_background(img: Image.Image, tolerance: int = 18) -> Image.Image:
@@ -21,10 +38,10 @@ def remove_solid_background(img: Image.Image, tolerance: int = 18) -> Image.Imag
 
     从四个角分别做容差洪水填充，只清除与边缘连通的区域，
     因此角色内部的同色像素（例如白色眼白）不会被误删。
-    输入已有透明通道时原样返回。
+    只有透明像素占比足够高时才认为已直出 alpha 并原样返回。
     """
     rgba = img.convert("RGBA")
-    if has_alpha(rgba):
+    if has_alpha(rgba) and alpha_coverage(rgba) >= MIN_TRANSPARENT_RATIO:
         return rgba
 
     rgb = rgba.convert("RGB")

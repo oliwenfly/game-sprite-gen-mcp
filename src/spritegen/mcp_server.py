@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import io
 import json
 import re
+import sys
+import time
+import traceback
+from datetime import datetime
 from pathlib import Path
+from typing import Any, Callable
 
 from mcp.server.mcpserver import Image as MCPImage
 from mcp.server.mcpserver import MCPServer
@@ -23,6 +30,70 @@ mcp = MCPServer("spritegen")
 def _dump(data: object) -> str:
     """统一 JSON 输出格式，保留中文与可读缩进。"""
     return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _log(message: str) -> None:
+    """把诊断信息写到 stderr，不污染 MCP 的 stdio 协议。"""
+    print(f"[spritegen] {message}", file=sys.stderr, flush=True)
+
+
+def _error_log_path() -> Path:
+    """错误日志落在项目根的 generated 下，不依赖配置是否可读。"""
+    return Path(__file__).resolve().parents[2] / "generated" / "mcp-errors.log"
+
+
+def _log_error(tool: str, exc: BaseException) -> None:
+    """把工具异常追加写盘。
+
+    客户端在慢请求上会先超时（MCP error -32001），此时服务端就算抛出
+    信息完整的异常，客户端也已经不再接收，所以必须落一份到磁盘事后查。
+    """
+    path = _error_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        detail = f"[{stamp}] {tool} 失败 status={getattr(exc, 'status', None)}\n{traceback.format_exc()}\n"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(detail)
+    except OSError as write_exc:
+        _log(f"写错误日志失败：{write_exc}")
+
+
+def _guard(func: Callable[..., Any]) -> Callable[..., Any]:
+    """统一捕获工具异常，把异常类型与完整消息返回给客户端。
+
+    MCP SDK 会把未捕获异常压成一句 "Error executing tool <name>"，
+    状态码、响应体、画布尺寸这些真正有用的信息全丢在服务端 stderr 里，
+    客户端只能看到"失败了"，无从排查，所以这里显式回传错误详情。
+    """
+    signature = inspect.signature(func)
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        started = time.monotonic()
+        _log(f"{func.__name__} 开始")
+        try:
+            result = func(*args, **kwargs)
+        except Exception as exc:
+            _log(f"{func.__name__} 失败（{time.monotonic() - started:.1f}s）：{type(exc).__module__}.{type(exc).__name__}: {exc}")
+            _log(traceback.format_exc())
+            _log_error(func.__name__, exc)
+            return [
+                _dump(
+                    {
+                        "ok": False,
+                        "tool": func.__name__,
+                        "error_type": f"{type(exc).__module__}.{type(exc).__name__}",
+                        "status": getattr(exc, "status", None),
+                        "error": str(exc),
+                    }
+                )
+            ]
+        _log(f"{func.__name__} 完成（{time.monotonic() - started:.1f}s）")
+        return result
+
+    wrapper.__signature__ = signature  # type: ignore[attr-defined]
+    return wrapper
 
 
 # 单图工具必须拒绝明显的动画请求，避免模型把“序列帧”当成普通图片处理。
@@ -121,6 +192,7 @@ def _with_preview(payload: dict, path: Path | None) -> list:
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def build_spritesheet(
     inputs: list[str],
     cols: int = 2,
@@ -199,6 +271,7 @@ def build_spritesheet(
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def inspect_spritesheet(
     image: str,
     cols: int,
@@ -215,7 +288,8 @@ def inspect_spritesheet(
 
 
 @mcp.tool(structured_output=False)
-def remove_background(image: str, tolerance: int = 18) -> str:
+@_guard
+def remove_background(image: str, tolerance: int = 30) -> str:
     """Remove a flat solid background by flood-filling from the four corners with tolerance, keeping interior pixels that share the color. Returns the output path.
 
     Output is written as <name>-nobg.png inside the outDir configured in config.json; the caller cannot choose the output path."""
@@ -229,6 +303,7 @@ def remove_background(image: str, tolerance: int = 18) -> str:
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def generate_image(
     prompt: str,
     size: str | None = None,
@@ -262,6 +337,7 @@ def generate_image(
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def edit_image(
     reference: str | list[str],
     prompt: str,
@@ -298,18 +374,19 @@ def edit_image(
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def generate_animation(
     prompt: str,
     motions: list[str] | None = None,
     quality: str | None = None,
     model: str | None = None,
     transparent: bool | None = None,
-    fps: int = 10,
+    fps: int = 24,
     retries: int = 1,
     max_deviation: float = 0.2,
     remove_bg: bool = True,
 ) -> list:
-    """MUST use this tool whenever the user asks for an animation, sprite sheet, sequence or multi-frame character. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Builds a sprite animation from text in one call. The frame count and grid are FIXED at 8 frames in a 4x2 grid and cannot be changed by any parameter or by wording in the prompt.
+    """MUST use this tool whenever the user asks for an animation, sprite sheet, sequence or multi-frame character. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Builds a sprite animation from text in one call. The prompt asks the model for 12 frames in a 4x3 grid and demands a transparent PNG with a real alpha channel, but frames are NOT cut on a fixed grid: every separated opaque region in the PNG becomes one frame, so the delivered frame count follows what the model actually drew.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -321,15 +398,15 @@ def generate_animation(
 
     ALWAYS WRITE `motions` YOURSELF. You are the one who understands the action, so decompose it into frames instead of leaving the model to guess. Rules:
     - One short English sentence per frame, describing only what changes in that frame, never repeating the character's appearance.
-    - 8 lines gives the most control (one per cell, in order). Fewer lines also works: they are treated as key poses and the image model interpolates the rest to fill all 8 cells. More than 8 are truncated.
+    - 12 lines gives the most control (one per cell, in order). Fewer lines also works: they are treated as key poses and the image model interpolates the rest to fill all 12 cells. More than 12 are truncated.
     - Frame 1 is the starting pose. The last frame must return to it for a loop (idle, walk, run) or to a neutral stance for a one-shot (attack, jump, hurt).
     - Symmetric cycles (walk, run): make the second half a mirror of the first half, swapping left and right.
     - State amplitudes as numbers ("shoulders rise by 1/10 of head height"), never "slightly", "barely" or "very subtle" — those words make the model barely move at all.
     - Omit `motions` only when you deliberately want the image model to invent the timing; coherence and loop closure are then not guaranteed.
 
-    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet. Cells are split exactly and frames are never rescaled, so each delivered frame keeps the native cell resolution. The output folder name is generated automatically, so repeated calls never overwrite each other; the absolute path of every artifact is returned.
+    Asking for 12 frames and a 4x3 layout is only a suggestion to the image model; nothing about the canvas size or the grid is enforced locally. Frames are cut from the alpha channel: nearby fragments are merged, tiny specks are dropped, boxes are sorted top-to-bottom then left-to-right, and each box is cropped with its native pixels (never rescaled). Whatever size the gateway returns is accepted as-is. The output folder name is generated automatically, so repeated calls never overwrite each other; the absolute path of every artifact is returned.
 
-    The result is checked before it is returned: empty cells, cells touching their edges, frame size spread, character identity across frames (subject area, aspect ratio, silhouette overlap) and motion coherence (adjacent-frame step differences, loop seam). Coherence is measured on aligned frames, so a character merely being drawn off-centre inside a cell is not mistaken for a broken animation. Problems are reported in `issues` with the offending frame number (1-based, matching frame-<n>.png); `ok` is false when any check fails, including alignment drift above 4 px. Exports spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>."""
+    The tool runs exactly one image-generation call and never redraws because of a quality check. Character identity across frames (subject area, aspect ratio, silhouette overlap) and motion coherence (adjacent-frame step differences, loop seam) are still measured and reported in `issues` with the frame number (1-based, matching frame-<n>.png), but they never block the export: the artifacts are always written. Exports spritesheet.png, frame-<n>.png, contact.png, overlay.png, preview.gif and manifest.json into <outDir>/<name>."""
     pipeline = SpritePipeline(settings=_settings())
     options = BuildOptions(
         cols=ANIMATION_COLS,
@@ -359,18 +436,19 @@ def generate_animation(
 
 
 @mcp.tool(structured_output=False)
+@_guard
 def edit_animation(
     reference: str | list[str],
     motions: str,
     quality: str | None = None,
     model: str | None = None,
     transparent: bool | None = None,
-    fps: int = 12,
+    fps: int = 24,
     retries: int = 1,
     max_deviation: float = 0.2,
     remove_bg: bool = True,
 ) -> list:
-    """MUST use this tool whenever the user asks to animate an existing drawing or supplied reference images for an animation. Accepts 1 to 3 reference images; they are labeled 图1, 图2, 图3 in upload order and can be referenced by those labels in `motions`. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Animates with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count. Frame count and grid are FIXED at 8 frames in a 4x2 grid.
+    """MUST use this tool whenever the user asks to animate an existing drawing or supplied reference images for an animation. Accepts 1 to 3 reference images; they are labeled 图1, 图2, 图3 in upload order and can be referenced by those labels in `motions`. NEVER use `generate_image`, `edit_image` or your built-in image generation for that request. Animates with ONE image-generation call: the whole sprite sheet is repainted in a single /v1/images/edits request, so the cost does not grow with the frame count. The prompt asks for 12 frames in a 4x3 grid and demands a transparent PNG with a real alpha channel, but frames are NOT cut on a fixed grid: every separated opaque region in the PNG becomes one frame.
 
     How to pick the tool automatically:
     - single picture, no reference image -> generate_image
@@ -380,11 +458,11 @@ def edit_animation(
 
     NEVER PREPROCESS THE REFERENCE IMAGES YOURSELF. Pass 1 to 3 absolute paths, for example ["D:/work/game/xgame/assets/fly/character/cankao.png"]. A single path is also accepted. They are uploaded in the order given and labeled 图1/图2/图3. Relative paths are rejected because the MCP process would resolve them against its own directory. Do not crop, split, composite, cut a character out, build a contact sheet, or re-encode them. Do not resize them yourself either: the server keeps each image byte-identical when it fits and only scales it down proportionally when it exceeds the model limit. There is no crop, region or box parameter, so preparing an intermediate image is wrong. A character sheet, a turnaround, a reference board — pass it in as-is. Scaling is the only local change and it never crops or rearranges the picture.
 
-    `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 8 cells. Write it in English and describe what moves; use 图1/图2/图3 to point at a specific reference image when needed. Everything else (art style, character design, outfit, colors) is inherited from the references, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
+    `motions` is ONE description of the action, for example "the fox jumps and waves both paws", not one entry per frame; the model decides how the action is distributed across the 12 cells. Write it in English and describe what moves; use 图1/图2/图3 to point at a specific reference image when needed. Everything else (art style, character design, outfit, colors) is inherited from the references, so do NOT re-describe the character in words — that fights the image and drags the result away from it.
 
-    Fixed by the tool, not by you: 8 frames, 4x2 grid, 2048x1024 generation canvas, and a single-row 8-column output sheet. Frames are never rescaled — each delivered frame keeps the native cell resolution and only gets translated. The output folder name is generated automatically, so repeated calls never overwrite each other.
+    Fixed by the tool, not by you: 12 frames, 4x3 grid, 2048x1536 generation canvas, and a single-row output sheet sorted top-to-bottom then left-to-right. Frames are never rescaled — each delivered frame keeps the native pixels and only gets translated. The output folder name is generated automatically, so repeated calls never overwrite each other.
 
-    Because the model repaints the grid, the result is checked afterwards: empty cells, cells touching their edges, frame size spread, character identity across frames and motion coherence. The whole sheet is re-rolled up to `retries` times when it fails, keeping the best attempt, and the problems are reported in `issues` with the offending frame number. The sheet is then split strictly into equal cells with exact proportional boundaries; overflowing content is a quality failure, never borrowed from a neighbouring cell.
+    The tool runs exactly one /v1/images/edits call and never redraws because of a quality check. Frames are cut from the alpha channel afterwards: nearby fragments are merged, tiny specks are dropped, boxes are sorted top-to-bottom then left-to-right, and each box is cropped with its native pixels. Any canvas size the gateway returns is accepted. Character identity across frames and motion coherence are still measured and reported in `issues` with the frame number, but they never block the export.
 
     Requires a gateway that exposes /v1/images/edits; the call fails with a clear message when the endpoint is missing. Exports reference-1.<ext> / reference-2.<ext> / reference-3.<ext> (the exact bytes sent to the model, byte-identical when no downscale was needed), source.png (the repainted grid), spritesheet.png, frame-<n>.png (numbered from 1), contact.png, overlay.png, preview.gif and manifest.json into an automatically named folder under outDir; the caller cannot choose the directory.
 

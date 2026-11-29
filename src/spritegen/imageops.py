@@ -33,7 +33,7 @@ def alpha_coverage(img: Image.Image, thresh: int = 250) -> float:
     return sum(hist[:thresh]) / total
 
 
-def remove_solid_background(img: Image.Image, tolerance: int = 18) -> Image.Image:
+def remove_solid_background(img: Image.Image, tolerance: int = 30) -> Image.Image:
     """用四角色键去除纯色背景，返回 RGBA 图像。
 
     从四个角分别做容差洪水填充，只清除与边缘连通的区域，
@@ -45,14 +45,15 @@ def remove_solid_background(img: Image.Image, tolerance: int = 18) -> Image.Imag
         return rgba
 
     rgb = rgba.convert("RGB")
-    corners = [
-        (0, 0),
-        (rgb.width - 1, 0),
-        (0, rgb.height - 1),
-        (rgb.width - 1, rgb.height - 1),
-    ]
-    for xy in corners:
-        # 有的角本身已被前一角填充覆盖，跳过以免重复填充标记色。
+    width, height = rgb.size
+    seeds: list[tuple[int, int]] = []
+    for x in range(width):
+        seeds.append((x, 0))
+        seeds.append((x, height - 1))
+    for y in range(1, height - 1):
+        seeds.append((0, y))
+        seeds.append((width - 1, y))
+    for xy in seeds:
         if rgb.getpixel(xy) == MARKER:
             continue
         ImageDraw.floodfill(rgb, xy, MARKER, thresh=tolerance)

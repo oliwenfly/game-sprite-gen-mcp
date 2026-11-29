@@ -87,15 +87,31 @@ def prepare_reference(data: bytes, label: str = "参考图") -> tuple[bytes, tup
         return buffer.getvalue(), size
 
 
-def _decode_item(item: dict) -> bytes:
-    """把接口返回项还原成图片字节。"""
+def _decode_item(item: dict, base: str = "", headers: dict[str, str] | None = None) -> bytes:
+    """把接口返回项还原成图片字节，下载失败时把 URL 与 HTTP 状态一起报出。
+
+    网关多数只回 url 不回 b64_json，这条下载路一旦失败就是 httpx 自己的异常，
+    原样冒泡出去只有一句 "Client error '401 Unauthorized'"，看不出是哪张图、
+    也看不出网关返回了什么，所以这里统一包成 ImageAPIError 并附上 URL。
+    """
     if item.get("b64_json"):
         return base64.b64decode(item["b64_json"])
-    url = item.get("url")
+    url = str(item.get("url") or "").strip()
     if not url:
-        raise ImageAPIError("返回项既没有 b64_json 也没有 url")
-    resp = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
-    resp.raise_for_status()
+        raise ImageAPIError(f"返回项既没有 b64_json 也没有 url：{str(item)[:300]}")
+    if url.startswith("/") and base:
+        url = f"{base.rstrip('/')}{url}"
+    try:
+        resp = httpx.get(url, headers=headers or {"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
+        resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        failed = getattr(exc, "response", None)
+        raise ImageAPIError(
+            f"下载接口返回的图片失败：{url}（{type(exc).__name__}: {exc}）",
+            status=getattr(failed, "status_code", None),
+        ) from exc
+    if not resp.content:
+        raise ImageAPIError(f"下载接口返回的图片是空内容：{url}", status=resp.status_code)
     return resp.content
 
 
@@ -207,9 +223,8 @@ class ImageClient:
             resp = client.post(endpoint, data=payload, files=files, headers=self._auth_headers())
         return self._collect(resp, endpoint, target_model)
 
-    @staticmethod
-    def _collect(resp: httpx.Response, endpoint: str, model: str) -> tuple[list[bytes], str]:
-        """校验响应并提取图片字节。"""
+    def _collect(self, resp: httpx.Response, endpoint: str, model: str) -> tuple[list[bytes], str]:
+        """校验响应并提取图片字节；200 但结构不对时把原始响应体一起带出来。"""
         if resp.status_code in (404, 405):
             body = resp.text[:500] or "(空响应)"
             raise ImageAPIError(
@@ -226,11 +241,27 @@ class ImageClient:
         try:
             data = resp.json()
         except ValueError as exc:
-            raise ImageAPIError(f"接口返回的不是 JSON：{resp.text[:300]}", status=resp.status_code) from exc
+            raise ImageAPIError(
+                f"接口返回的不是 JSON：{resp.text[:300]}；端点 {endpoint}",
+                status=resp.status_code,
+            ) from exc
+        if not isinstance(data, dict):
+            raise ImageAPIError(f"接口返回的 JSON 不是对象：{str(data)[:400]}；端点 {endpoint}", status=resp.status_code)
         items = data.get("data") or []
         if not items:
-            raise ImageAPIError(f"接口没有返回图片：{str(data)[:400]}", status=resp.status_code)
-        return [_decode_item(item) for item in items], str(data.get("model") or model)
+            raise ImageAPIError(
+                f"接口没有返回图片：{str(data)[:400]}；端点 {endpoint}，模型 {model}",
+                status=resp.status_code,
+            )
+        base = self.settings.api_base
+        blobs: list[bytes] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ImageAPIError(f"返回项不是对象：{str(item)[:300]}；端点 {endpoint}")
+            url = str(item.get("url") or "")
+            same_host = bool(url) and url.startswith(("/", base))
+            blobs.append(_decode_item(item, base, self._auth_headers() if same_host else None))
+        return blobs, str(data.get("model") or model)
 
 
 def load_image(data: bytes) -> Image.Image:

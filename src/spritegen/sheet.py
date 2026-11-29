@@ -24,7 +24,7 @@ class BuildOptions:
     lock_outline: bool = False
     feather: int = 3
     palette: int = 0
-    fps: int = 10
+    fps: int = 24
     loop: bool = True
     gutter: int = 4
     raw: bool = False
@@ -145,6 +145,163 @@ def split_grid(
         for col in range(cols)
     ]
     return frames, (xs[1] - xs[0], ys[1] - ys[0])
+
+
+# 二值掩码转逐字节 0/1，供行内区间查找直接对字节串做 find。
+_ALPHA_TO_BIT = bytes.maketrans(b"\x00\xff", b"\x00\x01")
+
+
+def _runs_per_row(mask: Image.Image) -> list[list[tuple[int, int]]]:
+    """逐行提取实体像素的连续区间，返回每行的 [start, end) 列表。
+
+    2000×1400 的画布逐像素判断在纯 Python 下要十几秒，改成对整行字节串
+    调用 find 定位区间，扫描交给 C 层，整张图只需百毫秒级。
+    """
+    width, height = mask.size
+    raw = mask.tobytes().translate(_ALPHA_TO_BIT)
+    rows: list[list[tuple[int, int]]] = []
+    for y in range(height):
+        line = raw[y * width : (y + 1) * width]
+        spans: list[tuple[int, int]] = []
+        start = line.find(b"\x01")
+        while start != -1:
+            end = line.find(b"\x00", start)
+            if end == -1:
+                end = width
+            spans.append((start, end))
+            start = line.find(b"\x01", end)
+        rows.append(spans)
+    return rows
+
+
+def _components(rows: list[list[tuple[int, int]]], gap: int) -> list[tuple[int, int, int, int]]:
+    """用并查集把逐行区间合并成连通域，返回每个连通域的外接框。
+
+    相邻两行的区间只要水平距离不超过 gap 就判为连通，这样抗锯齿造成的
+    一两像素断裂不会把一只手或一条尾巴拆成独立的一帧。
+    """
+    parent: list[int] = []
+    meta: list[tuple[int, int, int]] = []
+    ids: list[list[int]] = []
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        root_a, root_b = find(first), find(second)
+        if root_a != root_b:
+            parent[root_b] = root_a
+
+    for y, spans in enumerate(rows):
+        row_ids: list[int] = []
+        for start, end in spans:
+            parent.append(len(parent))
+            meta.append((y, start, end))
+            row_ids.append(len(meta) - 1)
+        ids.append(row_ids)
+        if y == 0:
+            continue
+        for index, (start, end) in enumerate(spans):
+            for previous, (prev_start, prev_end) in enumerate(rows[y - 1]):
+                if prev_start - gap <= end and start - gap <= prev_end:
+                    union(row_ids[index], ids[y - 1][previous])
+
+    groups: dict[int, list[int]] = {}
+    for index in range(len(meta)):
+        groups.setdefault(find(index), []).append(index)
+    boxes: list[tuple[int, int, int, int]] = []
+    for members in groups.values():
+        tops = [meta[index][0] for index in members]
+        lefts = [meta[index][1] for index in members]
+        rights = [meta[index][2] for index in members]
+        boxes.append((min(lefts), min(tops), max(rights), max(tops) + 1))
+    return boxes
+
+
+def _box_gap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    """两个外接框之间的最短距离，重叠或相接时为 0。"""
+    dx = max(0, max(a[0], b[0]) - min(a[2], b[2]))
+    dy = max(0, max(a[1], b[1]) - min(a[3], b[3]))
+    return max(dx, dy)
+
+
+def _merge_boxes(
+    boxes: list[tuple[int, int, int, int]], gap: int
+) -> list[tuple[int, int, int, int]]:
+    """把贴近的小碎块并进大框，避免分离的手、飘带被拆成独立帧。
+
+    只在较小框面积不足较大框四分之一时才合并：两个真实角色面积相当，
+    哪怕靠得再近也不会被并成一帧，这正是 12 帧密集布局里丢帧的原因。
+    """
+    merged = list(boxes)
+    changed = True
+    while changed:
+        changed = False
+        result: list[tuple[int, int, int, int]] = []
+        for box in merged:
+            box_area = (box[2] - box[0]) * (box[3] - box[1])
+            for index, other in enumerate(result):
+                other_area = (other[2] - other[0]) * (other[3] - other[1])
+                smaller = min(box_area, other_area)
+                larger = max(box_area, other_area)
+                if _box_gap(box, other) <= gap and smaller <= larger * 0.25:
+                    result[index] = (
+                        min(box[0], other[0]),
+                        min(box[1], other[1]),
+                        max(box[2], other[2]),
+                        max(box[3], other[3]),
+                    )
+                    changed = True
+                    break
+            else:
+                result.append(box)
+        merged = result
+    return merged
+
+
+def _reading_order(
+    boxes: list[tuple[int, int, int, int]]
+) -> list[tuple[int, int, int, int]]:
+    """按从上到下、从左到右排序外接框，让帧序与网格的阅读方向一致。"""
+    if not boxes:
+        return []
+    heights = sorted(box[3] - box[1] for box in boxes)
+    unit = max(1, round(heights[len(heights) // 2] * 0.6))
+    return sorted(boxes, key=lambda box: (round(((box[1] + box[3]) * 0.5) / unit), box[0]))
+
+
+def split_by_alpha(
+    img: Image.Image,
+    *,
+    thresh: int = 32,
+    link_ratio: float = 0.004,
+    merge_ratio: float = 0.010,
+    min_area_ratio: float = 0.015,
+) -> list[Image.Image]:
+    """按透明区域自动切出每一帧，完全不依赖网格坐标。
+
+    生图模型不可能严格按等分格子画满，所以这里不按坐标均分：把 alpha
+    连通域的外接框当作一帧，把贴近的碎块并进大框（飘带、粒子、分离的手），
+    丢掉面积过小的噪点，最后按阅读顺序排序。图片多大、几行几列都不重要。
+    连通容差比合并容差小：前者决定两帧是否粘连，后者只负责把碎块捡回来。
+    """
+    rgba = img.convert("RGBA")
+    mask = _alpha_mask(rgba, thresh)
+    if mask.getbbox() is None:
+        return []
+    short_side = min(rgba.size)
+    link_gap = max(2, round(short_side * link_ratio))
+    merge_gap = max(4, round(short_side * merge_ratio))
+    boxes = _components(_runs_per_row(mask), link_gap)
+    areas = [(box[2] - box[0]) * (box[3] - box[1]) for box in boxes]
+    biggest = max(areas) if areas else 0
+    kept = [box for box, area in zip(boxes, areas) if area >= biggest * min_area_ratio]
+    if not kept:
+        kept = boxes
+    return [rgba.crop(box) for box in _reading_order(_merge_boxes(kept, merge_gap))]
 
 
 class SheetBuilder:

@@ -12,50 +12,23 @@ from . import imageops
 from .api import ImageAPIError, ImageClient, load_image, prepare_reference, sniff_image
 from .coherence import CoherenceReport, inspect_coherence
 from .config import Settings, auto_name, load_settings, resolve_asset_dir
-from .inspect import GridReport, inspect_grid, quality_issues
-from .sheet import BuildOptions, BuildResult, SheetBuilder, split_grid
+from .sheet import BuildOptions, BuildResult, SheetBuilder, split_by_alpha
 
-# 序列帧的帧数与网格是硬常量：8 帧、4 列 × 2 行。
-# 这个数值来自实测——8 帧是模型一次画完整张网格还能保持角色一致的上限，
-# 再往上（12/16 帧）空帧、跨格、每格换脸的概率会陡增。
-# 调用方无论怎么在提示词里写帧数，都会被下面的规格段覆盖。
-ANIMATION_FRAMES = 8
+# 序列帧的排版建议：12 帧、4 列 × 3 行。
+# 8 帧画一个完整的跳跃循环每帧跨度太大，播放起来像翻页，12 帧把动作拆得更细。
+# 这只是写给模型的排版要求，真正切帧按透明连通区域来，切出几帧就交付几帧。
+ANIMATION_FRAMES = 12
 ANIMATION_COLS = 4
-ANIMATION_ROWS = 2
+ANIMATION_ROWS = 3
 
-# 生成画布：4×2 网格，首选 2048×1024（每格 512×512）。
-# 部分网关只接受自己支持的尺寸，拒绝时会按下面的候选表降级一次，
-# 只要比例仍是 4:2，等分切格就依然成立。
-ANIMATION_CANVAS = (2048, 1024)
-ANIMATION_CANVAS_SIZE = "2048x1024"
-ANIMATION_CANVAS_FALLBACKS = (ANIMATION_CANVAS_SIZE, "1536x1024")
-
-# 画布比例容差：很多网关不接受 2048x1024，会按自己支持的最大尺寸返回
-# （例如 1536x1024）。只要比例仍是 4:2，等分切格依然成立，没必要直接失败；
-# 比例真不对才报错，因为那意味着模型没按 4×2 排版。
-ANIMATION_ASPECT_TOLERANCE = 0.03
+# 生成画布：4×3 网格，首选 2048×1536（每格 512×512）。
+# 网关不认这个尺寸时会按候选表降级一次，返回什么尺寸都照收，本地按实际切格。
+ANIMATION_CANVAS = (2048, 1536)
+ANIMATION_CANVAS_SIZE = "2048x1536"
+ANIMATION_CANVAS_FALLBACKS = (ANIMATION_CANVAS_SIZE, "1536x1152")
 
 # 只有错误信息里点到这两个参数，才认为透明参数本身不被支持。
 ALPHA_PARAM_HINT = re.compile(r"background|output_format|output format|transparent", re.IGNORECASE)
-
-
-def require_animation_canvas(
-    image: Image.Image,
-    cols: int = ANIMATION_COLS,
-    rows: int = ANIMATION_ROWS,
-) -> None:
-    """校验画布比例是 cols:rows（实际像素尺寸不限），绝不拉伸或重切错误画布。"""
-    if image.height <= 0:
-        raise ImageAPIError(f"生成画布尺寸异常：{image.width}×{image.height}")
-    expected = cols / rows
-    actual = image.width / image.height
-    if abs(actual - expected) / expected > ANIMATION_ASPECT_TOLERANCE:
-        raise ImageAPIError(
-            f"生成画布是 {image.width}×{image.height}（宽高比 {actual:.2f}），"
-            f"序列帧要求 {cols}:{rows}（宽高比 {expected:.2f}）的画布，"
-            f"例如 {ANIMATION_CANVAS[0]}×{ANIMATION_CANVAS[1]}。"
-            "本地不会拉伸或重切错误画布，请重试。"
-        )
 
 
 MAX_REFERENCE_IMAGES = 3
@@ -93,8 +66,12 @@ ALIGNMENT_RMS_LIMIT = 4.0
 # 网格模板里的背景描述：要透明通道就直接要 alpha，否则要纯色便于本地抠图。
 BACKDROP_SOLID = "flat uniform single-color background"
 BACKDROP_TRANSPARENT = (
-    "fully transparent background with a real alpha channel, no floor, no cast shadow, "
-    "no frame and clean edges without white halo"
+    "Output a transparent PNG image. The background behind the character must be fully transparent, "
+    "alpha channel equal to 0, saved as a PNG that really carries an alpha channel. "
+    "Do not paint any background, do not paint a checkerboard pattern, do not paint a grey and white "
+    "transparency grid, do not fill the empty area with white or any other color: "
+    "every pixel that is not part of a character must be transparent. "
+    "No floor, no cast shadow, no frame, clean edges without white halo"
 )
 
 # 每次都追加的网格规格。放在用户描述之后，并且显式覆盖用户提到的帧数，
@@ -115,13 +92,6 @@ PROMPT_TEMPLATE = (
     "no shadow between cells."
 )
 
-# 首次生成不合格时追加的强化提示，重点约束空格、居中和大小一致。
-RETRY_HINT = (
-    " This time pay special attention to: the grid must be strictly {cols} columns by {rows} rows, "
-    "exactly one complete character centered in each cell, no empty cells, no merged cells, "
-    "and the same character size in every cell."
-)
-
 # 调用方给了逐帧描述时，用这段把它们编号后注入。
 MOTIONS_EXACT = "Draw exactly these {count} frames, one per cell, in this order:"
 # 帧数不足 8 时明确要求模型自己补间，否则它可能只画几格、剩下留空。
@@ -132,12 +102,16 @@ MOTIONS_EXPAND = (
 )
 
 # 逐帧编辑时的背景要求：参考图里可能带场景，必须替换成可抠的纯白。
-WHITE_BACKDROP = "a flat pure white background, no scenery, no sky, no clouds, no floor"
+WHITE_BACKDROP = (
+    "a flat pure white background, one single uniform color, no scenery, no sky, no clouds, "
+    "no floor, no checkerboard pattern, no transparency grid"
+)
 
 # 整张网格编辑模板：一次调用让模型把整张序列帧图集重画出来，成本与帧数无关。
 # 刻意不写任何具体角色特征（帽子、尾巴、毛色等），否则换成别的角色时
 # 这些约束会和参考图互相矛盾，导致画面被强行改成模板里描述的角色。
 SHEET_EDIT_TEMPLATE = (
+    "{backdrop}. "
     "Redraw this sprite sheet with the character performing: {motion}. "
     "Keep the same grid layout as the reference image: exactly {cols} columns and {rows} rows, "
     "exactly {frames} equal cells, same cell size and same cell boundaries, "
@@ -150,15 +124,7 @@ SHEET_EDIT_TEMPLATE = (
     "Every cell must hold exactly one complete small copy of the character with a clear empty margin "
     "around it; never draw one large character spanning several cells and never crop a character "
     "at a cell boundary. "
-    "Replace the background with {backdrop}. "
     "No text, no watermark, no border, no grid lines, no shadow between cells."
-)
-
-# 整张网格重试时追加的强化提示，重点约束格子数量与空帧。
-SHEET_RETRY_HINT = (
-    " This time pay special attention to: keep exactly the same grid as the reference image, "
-    "exactly one complete character centered in each cell, no empty cells, no extra cells, "
-    "and the same character size in every cell."
 )
 
 
@@ -389,87 +355,57 @@ class SpritePipeline:
         model: str | None = None,
         transparent: bool | None = None,
         max_deviation: float = 0.2,
-        fps: int = 10,
+        fps: int = 24,
     ) -> AnimationResult:
-        """生成固定 8 帧（4×2）的序列帧，质检不合格时重试。
+        """生成序列帧：提示词只负责建议排版，切帧按透明区域的实际连通块来。
 
-        帧数与网格是常量，调用方无法通过参数或提示词改掉。
-        motions 只是可选的关键帧提词：给了就按编号注入，不给就让模型自由发挥。
+        帧数与网格只是写给模型的排版要求，本地不按坐标等分，也不因质检不通过
+        重画：一次接口调用拿到图就切，质检结果只写进 issues 供参考。
+        motions 是可选的关键帧提词：给了就按编号注入，不给就让模型自由发挥。
         产物目录名自动随机生成，调用方不能指定，也就不会覆盖已有产物。
-        交付帧不做缩放，尺寸就是生成画布等分后的格子大小。
         """
         self.settings.require_key()
         cols, rows = ANIMATION_COLS, ANIMATION_ROWS
         opts = options or BuildOptions()
         opts.cols, opts.rows = cols, rows
         opts.fps = fps
-        use_alpha = self.settings.transparent if transparent is None else transparent
 
         asset_name = auto_name("anim")
         target = resolve_asset_dir(self.settings, asset_name, "anim")
         target.mkdir(parents=True, exist_ok=True)
 
-        best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
-        attempts = 0
-        canvas_error: ImageAPIError | None = None
-        for attempt in range(max(0, retries) + 1):
-            attempts = attempt + 1
-            text = self.compose_prompt(prompt, cols, rows, use_alpha, motions)
-            # 重试时追加更明确的约束，引导模型修正空格、跨格与尺寸不一致。
-            if attempt > 0:
-                text += RETRY_HINT.format(cols=cols, rows=rows)
-            blobs, used_model = self._call_with_size_fallback(
-                self.client.generate,
-                text,
-                use_alpha=use_alpha,
-                quality=quality,
-                model=model,
-                n=1,
-            )
-            base = load_image(blobs[0])
-            try:
-                require_animation_canvas(base)
-            except ImageAPIError as exc:
-                # 画布比例不对是这次画错了，留着余下的重试次数比直接失败更划算。
-                canvas_error = exc
-                continue
-            image = self._key_out(base, remove_bg)
-            report = inspect_grid(image, cols, rows, thresh=opts.thresh)
-            issues = quality_issues(report, max_deviation)
-            # 结构过关才值得跑一致性检查：空帧、满格这些问题会让后续统计失真。
-            coherence: CoherenceReport | None = None
-            if not issues:
-                frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
-                coherence = self._check_frames(frames, opts.thresh, opts.loop)
-                issues = list(coherence.issues)
-            # 记录问题数最少的一版，即使最终都不合格也输出其中最好的结果。
-            if best is None or len(issues) < len(best[2]):
-                best = (image, report, issues, used_model, coherence)
-            if not issues:
-                break
-
-        if best is None:
-            raise canvas_error or ImageAPIError("生成失败：没有拿到可用的画布")
-        image, report, issues, used_model, coherence = best
-        # 保留去背后的原始网格图，方便后续追溯或重新构建。
+        use_alpha = self.settings.transparent if transparent is None else transparent
+        text = self.compose_prompt(prompt, cols, rows, use_alpha, motions)
+        blobs, used_model = self._call_with_size_fallback(
+            self.client.generate,
+            text,
+            use_alpha=use_alpha,
+            quality=quality,
+            model=model,
+            n=1,
+        )
+        self._save_raw(blobs, target, "raw")
+        image = self._key_out(load_image(blobs[0]), remove_bg)
         source = target / "source.png"
         image.save(source)
-
-        frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
+        frames = split_by_alpha(image, thresh=opts.thresh)
+        if not frames:
+            raise ImageAPIError("生成图里没有任何不透明内容，无法切帧")
         built: BuildResult = SheetBuilder(opts).build(frames, target, asset_name, gif=True)
-        # 对齐残差是交付质量的硬指标：rms 抖动超过 ALIGNMENT_RMS_LIMIT 的图集不该被当成成功。
-        issues = list(issues) + self._alignment_issues(built.alignment)
+        coherence = self._check_frames(frames, opts.thresh, opts.loop) if len(frames) > 1 else None
+        issues = list(coherence.issues) if coherence else []
+        issues += self._alignment_issues(built.alignment)
 
         return AnimationResult(
             model=used_model,
-            attempts=attempts,
+            attempts=1,
             source=source,
             spritesheet=built.spritesheet,
             manifest=built.manifest,
             frame_count=built.frame_count,
             frame_size=built.frame_size,
             pivot=built.pivot,
-            report=report.as_dict(),
+            report={},
             name=asset_name,
             issues=issues,
             contact=built.contact,
@@ -543,7 +479,7 @@ class SpritePipeline:
         retries: int = 1,
         max_deviation: float = 0.2,
         remove_bg: bool = True,
-        fps: int = 12,
+        fps: int = 24,
     ) -> ReferenceAnimationResult:
         """以参考图为底整张重绘：只调用一次接口，让模型把整张网格画出来。
 
@@ -585,54 +521,28 @@ class SpritePipeline:
             len(ref_blobs),
         )
 
-        best: tuple[Image.Image, GridReport, list[str], str, CoherenceReport | None] | None = None
-        attempts = 0
-        canvas_error: ImageAPIError | None = None
-        for attempt in range(max(0, retries) + 1):
-            attempts = attempt + 1
-            text = prompt_body if attempt == 0 else prompt_body + SHEET_RETRY_HINT
-            blobs, used_model = self._call_with_size_fallback(
-                self.client.edit,
-                text,
-                ref_blobs,
-                use_alpha=use_alpha,
-                quality=quality,
-                model=model,
-            )
-            base = load_image(blobs[0])
-            try:
-                require_animation_canvas(base)
-            except ImageAPIError as exc:
-                # 画布比例不对是这次画错了，留着余下的重试次数比直接失败更划算。
-                canvas_error = exc
-                continue
-            image = self._key_out(base, remove_bg)
-            report = inspect_grid(image, cols, rows, thresh=opts.thresh)
-            issues = quality_issues(report, max_deviation)
-            coherence: CoherenceReport | None = None
-            if not issues:
-                frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
-                coherence = self._check_frames(frames, opts.thresh, opts.loop)
-                issues = list(coherence.issues)
-            # 记录问题数最少的一版，即使都不合格也输出其中最好的结果。
-            if best is None or len(issues) < len(best[2]):
-                best = (image, report, issues, used_model, coherence)
-            if not issues:
-                break
-
-        if best is None:
-            raise canvas_error or ImageAPIError("生成失败：没有拿到可用的画布")
-        image, report, issues, used_model, coherence = best
-        # 保留整张网格原图，方便追溯或重新切帧。
+        blobs, used_model = self._call_with_size_fallback(
+            self.client.edit,
+            prompt_body,
+            ref_blobs,
+            use_alpha=use_alpha,
+            quality=quality,
+            model=model,
+        )
+        self._save_raw(blobs, target, "raw")
+        image = self._key_out(load_image(blobs[0]), remove_bg)
         source_path = target / "source.png"
         image.save(source_path)
-
-        frames, _ = split_grid(image, cols, rows, thresh=opts.thresh)
+        frames = split_by_alpha(image, thresh=opts.thresh)
+        if not frames:
+            raise ImageAPIError("重绘结果里没有任何不透明内容，无法切帧")
         built: BuildResult = SheetBuilder(opts).build(frames, target, asset_name, gif=True)
-        issues = list(issues) + self._alignment_issues(built.alignment)
+        coherence = self._check_frames(frames, opts.thresh, opts.loop) if len(frames) > 1 else None
+        issues = list(coherence.issues) if coherence else []
+        issues += self._alignment_issues(built.alignment)
         return ReferenceAnimationResult(
             model=used_model,
-            attempts=attempts,
+            attempts=1,
             references=ref_paths,
             source=source_path,
             spritesheet=built.spritesheet,
@@ -642,7 +552,7 @@ class SpritePipeline:
             pivot=built.pivot,
             name=asset_name,
             issues=issues,
-            report=report.as_dict(),
+            report={},
             contact=built.contact,
             gif=built.gif,
             overlay=built.overlay,
@@ -677,15 +587,34 @@ class SpritePipeline:
         )
 
     @staticmethod
-    def _save_images(blobs: list[bytes], target: Path, stem: str, remove_bg: bool) -> list[Path]:
-        """把接口返回的图片落盘；一次多张时按序号命名，避免互相覆盖。"""
+    def _save_raw(blobs: list[bytes], target: Path, stem: str) -> list[Path]:
+        """把接口返回的原始字节按真实格式写盘，不做任何解码。
+
+        接口返回图片就意味着这次调用已经计费，后面去背、切帧、合图任何一步
+        出错都不该让这张图消失，所以这一步必须排在所有本地处理之前。
+        """
         paths: list[Path] = []
         multi = len(blobs) > 1
         for index, blob in enumerate(blobs):
-            image = load_image(blob)
-            if remove_bg:
-                image = imageops.remove_solid_background(image)
+            ext, _ = sniff_image(blob)
+            path = target / (f"{stem}-{index + 1}.{ext}" if multi else f"{stem}.{ext}")
+            path.write_bytes(blob)
+            paths.append(path)
+        return paths
+
+    @classmethod
+    def _save_images(cls, blobs: list[bytes], target: Path, stem: str, remove_bg: bool) -> list[Path]:
+        """把接口返回的图片落盘；一次多张时按序号命名，避免互相覆盖。
+
+        先按真实字节原样写一份再去背覆盖，去背本身失败也不会丢掉原始图。
+        """
+        paths: list[Path] = []
+        multi = len(blobs) > 1
+        for index, blob in enumerate(blobs):
             path = target / (f"{stem}-{index + 1}.png" if multi else f"{stem}.png")
+            ext, _ = sniff_image(blob)
+            path.with_suffix(f".{ext}").write_bytes(blob)
+            image = imageops.remove_solid_background(load_image(blob)) if remove_bg else load_image(blob)
             image.save(path)
             paths.append(path)
         return paths

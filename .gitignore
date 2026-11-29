@@ -17,6 +17,7 @@ tmp/
 temp/
 *.log
 logs/
+AGENTS.md
 
 # Python
 __pycache__/

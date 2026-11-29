@@ -4,7 +4,9 @@
 
 给 AI 客户端用的生图 MCP：生成单图、改单图，以及生成/修改固定 8 帧序列帧动画。
 
-![fox_hit 序列帧瓦片图](example-fox-hit.png)
+| 原图（模型输出的瓦片图） | GIF 预览 |
+| --- | --- |
+| ![fox_cheer 序列帧瓦片图](example-fox-cheer.png) | ![fox_cheer 序列帧 GIF](example-fox-cheer.gif) |
 
 ## 功能
 

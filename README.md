@@ -4,7 +4,9 @@ English | [中文](README.zh-CN.md)
 
 An image-generation MCP for AI clients: generate single images, edit single images, and generate or edit fixed 8-frame sprite animations.
 
-![fox_hit sprite sheet](example-fox-hit.png)
+| Source sheet (model output) | GIF preview |
+| --- | --- |
+| ![fox_cheer sprite sheet](example-fox-cheer.png) | ![fox_cheer animation](example-fox-cheer.gif) |
 
 ## Features
 

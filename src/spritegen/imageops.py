@@ -97,10 +97,3 @@ def defringe(rgba: Image.Image, ring: int = 1) -> Image.Image:
     out = color.convert("RGBA")
     out.putalpha(alpha)
     return out
-
-
-def flatten(img: Image.Image, color: tuple[int, int, int, int] = (255, 255, 255, 255)) -> Image.Image:
-    """把透明图像压到纯色底上，返回 RGB，供 GIF 等不支持 alpha 的格式使用。"""
-    canvas = Image.new("RGBA", img.size, color)
-    canvas.alpha_composite(img.convert("RGBA"))
-    return canvas.convert("RGB")

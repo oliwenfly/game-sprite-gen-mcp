@@ -9,8 +9,6 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
-from .imageops import flatten
-
 
 @dataclass
 class BuildOptions:
@@ -302,6 +300,69 @@ def split_by_alpha(
     if not kept:
         kept = boxes
     return [rgba.crop(box) for box in _reading_order(_merge_boxes(kept, merge_gap))]
+
+
+# GIF 只支持 1 bit 透明，alpha 只能二值判定；阈值取 128，
+# 半透明描边归到透明一侧，否则边缘会被当成实色，缩放后出现脏边。
+_GIF_ALPHA_CUT = 128
+# 透明索引固定用调色板最后一格，避免和量化出的真实颜色抢位。
+_GIF_TRANSPARENT_INDEX = 255
+
+
+def _gif_frame(frame: Image.Image, scale: int = 1) -> Image.Image:
+    """把 RGBA 帧转成带透明索引的 GIF 调色板帧。
+
+    GIF 没有 alpha 通道，只能指定某个调色板索引整体透明。之前压白底的做法
+    放到深色界面或引擎里会带一圈白边，所以这里保留二进制透明：透明像素改写成
+    末位索引，再通过 info["transparency"] 告诉编码器哪个索引是透明的。
+    """
+    rgba = frame.convert("RGBA")
+    if scale > 1:
+        # 只用整数倍放大预览图：放大交付帧会破坏像素采样的一致性。
+        rgba = rgba.resize((rgba.width * scale, rgba.height * scale), Image.LANCZOS)
+    # 留一格给透明，真实内容只量化为 255 色；量化色数不足时索引不会用到 255。
+    paletted = rgba.convert("RGB").quantize(
+        colors=_GIF_TRANSPARENT_INDEX, method=Image.Quantize.MEDIANCUT
+    )
+    # 调色板可能有缺省位（量化色数不足 255），补齐到 256 格再写入透明位。
+    palette = (paletted.getpalette() or [])[: 256 * 3]
+    palette += [0] * (256 * 3 - len(palette))
+    paletted.putpalette(palette)
+
+    transparent = rgba.getchannel("A").point(lambda v: 255 if v <= _GIF_ALPHA_CUT else 0)
+    paletted.paste(_GIF_TRANSPARENT_INDEX, transparent)
+    # disposal=2 表示每帧画完清回背景，避免上一帧的像素残留。
+    paletted.info.update({"transparency": _GIF_TRANSPARENT_INDEX, "disposal": 2})
+    return paletted
+
+
+def save_gif(
+    frames: list[Image.Image],
+    path: str | Path,
+    *,
+    fps: int = 24,
+    loop: bool = True,
+    scale: int = 1,
+) -> Path:
+    """把帧序列导出为保留透明背景的 GIF，返回文件路径。
+
+    scale 只用于预览放大，不影响交付帧；帧数不因缩放变化。
+    """
+    if not frames:
+        raise ValueError("没有可用的帧")
+    images = [_gif_frame(frame, scale) for frame in frames]
+    options: dict = {
+        "save_all": True,
+        "append_images": images[1:],
+        "duration": max(20, round(1000 / max(1, fps))),
+        "disposal": 2,
+        "optimize": False,
+    }
+    if loop:
+        options["loop"] = 0
+    target = Path(path)
+    images[0].save(target, **options)
+    return target
 
 
 class SheetBuilder:
@@ -776,22 +837,8 @@ class SheetBuilder:
         }
 
     def _save_gif(self, path: Path) -> None:
-        """把帧序列导出为 GIF 预览，透明区域压在白色底上。"""
-        if not self.frames:
-            return
-        duration = max(20, round(1000 / max(1, self.opts.fps)))
-        # GIF 不支持半透明，先压到白底；disposal=2 表示每帧重置画布，避免残影。
-        images = [flatten(frame) for frame in self.frames]
-        options: dict = {
-            "save_all": True,
-            "append_images": images[1:],
-            "duration": duration,
-            "disposal": 2,
-            "optimize": False,
-        }
-        if self.opts.loop:
-            options["loop"] = 0
-        images[0].save(path, **options)
+        """把帧序列导出为 GIF 预览，保留透明背景。"""
+        save_gif(self.frames, path, fps=self.opts.fps, loop=self.opts.loop)
 
     # ---------- 入口 ----------
 
